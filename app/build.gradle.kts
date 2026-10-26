@@ -7,7 +7,7 @@ android {
     namespace = "com.mandobt"
     compileSdk = 34
     defaultConfig {
-        applicationId = "com.mandobt"
+        applicationId = "com.mandobt.pro"
         minSdk = 28            // Android 9: primera versión con BluetoothHidDevice
         targetSdk = 34
         versionCode = 1

@@ -133,8 +133,8 @@ class KbState
             int vk = Win.HidToVk(p[i]);
             if (vk != 0) next.Add(vk);
         }
-        foreach (var k in cur.Where(k => !next.Contains(k)).ToList()) Win.Key(k, false);
-        foreach (var k in next.Where(k => !cur.Contains(k)).ToList()) Win.Key(k, true);
+        foreach (var gone in cur.Where(a => !next.Contains(a)).ToList()) Win.Key(gone, false);
+        foreach (var added in next.Where(b => !cur.Contains(b)).ToList()) Win.Key(added, true);
         cur = next;
     }
 
@@ -253,18 +253,213 @@ class PadState : IDisposable
     }
 }
 
+/// <summary>Convierte el mando en teclado y mouse (no necesita ningún driver). Se configura en mapeo.txt.</summary>
+class PadKm : IDisposable
+{
+    public int Map;
+    static readonly int[] SEQ = { 0, 1, -1, 2, 3, -1, 4, 5, 11, 12, 6, 7, 10, 8, 9 };
+    readonly Dictionary<string, string> map = new();
+    HashSet<string> cur = new();
+    volatile float rsx;
+    volatile float rsy;
+    bool rightMouse = true;
+    float sens = 12f;
+    float accX, accY;
+    readonly System.Threading.Timer timer;
+
+    const string DEFAULTS = """
+# MandoBT-Pro: mapeo del mando a teclado y mouse (modo sin driver)
+# Formato:  ENTRADA=TECLA
+# TECLA puede ser: una letra, un numero, SPACE, ENTER, ESC, TAB, SHIFT, CTRL, ALT,
+# UP, DOWN, LEFT, RIGHT, BACKSPACE, DELETE, F1 a F12, MOUSE1 (clic izq), MOUSE2 (clic der), MOUSE3 (medio)
+# Despues de cambiar este archivo, cierra y vuelve a abrir MandoBT-Pro.exe
+
+A=SPACE
+B=C
+X=R
+Y=E
+LB=Q
+RB=F
+LT=MOUSE2
+RT=MOUSE1
+BACK=TAB
+START=ESC
+HOME=M
+L3=SHIFT
+R3=V
+DPAD_UP=UP
+DPAD_DOWN=DOWN
+DPAD_LEFT=LEFT
+DPAD_RIGHT=RIGHT
+LSTICK_UP=W
+LSTICK_DOWN=S
+LSTICK_LEFT=A
+LSTICK_RIGHT=D
+
+# Palanca derecha: MOUSE (mueve el cursor / la mira) u OFF
+RSTICK=MOUSE
+# Velocidad de la mira con la palanca derecha (numero, por ejemplo 6 a 25)
+MOUSE_SENS=12
+""";
+
+    public PadKm()
+    {
+        LoadConfig();
+        timer = new System.Threading.Timer(_ => Tick(), null, 0, 8);
+    }
+
+    void LoadConfig()
+    {
+        string path = Path.Combine(Path.GetDirectoryName(Environment.ProcessPath) ?? ".", "mapeo.txt");
+        string text = null;
+        try
+        {
+            if (!File.Exists(path)) File.WriteAllText(path, DEFAULTS.Replace("\r\n", "\n").Replace("\n", "\r\n"));
+            text = File.ReadAllText(path);
+        }
+        catch { }
+        if (text == null) text = DEFAULTS;
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line[0] == '#') continue;
+            int i = line.IndexOf('=');
+            if (i <= 0) continue;
+            string name = line.Substring(0, i).Trim().ToUpperInvariant();
+            string val = line.Substring(i + 1).Trim();
+            if (name == "RSTICK") rightMouse = val.ToUpperInvariant() == "MOUSE";
+            else if (name == "MOUSE_SENS")
+            {
+                if (float.TryParse(val, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float sv)) sens = sv;
+            }
+            else map[name] = val;
+        }
+    }
+
+    static int ParseKey(string k)
+    {
+        k = k.Trim().ToUpperInvariant();
+        if (k.Length == 1 && k[0] >= 'A' && k[0] <= 'Z') return k[0];
+        if (k.Length == 1 && k[0] >= '0' && k[0] <= '9') return k[0];
+        if (k.Length >= 2 && k[0] == 'F' && int.TryParse(k.Substring(1), out int f) && f >= 1 && f <= 12) return 0x6F + f;
+        switch (k)
+        {
+            case "SPACE": return 0x20;
+            case "ENTER": return 0x0D;
+            case "ESC": return 0x1B;
+            case "TAB": return 0x09;
+            case "SHIFT": return 0xA0;
+            case "CTRL": return 0xA2;
+            case "ALT": return 0xA4;
+            case "UP": return 0x26;
+            case "DOWN": return 0x28;
+            case "LEFT": return 0x25;
+            case "RIGHT": return 0x27;
+            case "BACKSPACE": return 0x08;
+            case "DELETE": return 0x2E;
+            default: return 0;
+        }
+    }
+
+    void Press(string input, bool down)
+    {
+        if (!map.TryGetValue(input, out var target)) return;
+        string t = target.ToUpperInvariant();
+        if (t.StartsWith("MOUSE"))
+        {
+            int n = t == "MOUSE1" ? 0 : t == "MOUSE2" ? 1 : t == "MOUSE3" ? 2 : -1;
+            if (n >= 0) Win.Button(n, down);
+        }
+        else
+        {
+            int vk = ParseKey(t);
+            if (vk != 0) Win.Key(vk, down);
+        }
+    }
+
+    void Tick()
+    {
+        if (!rightMouse) return;
+        float x = rsx, y = rsy;
+        float m = (float)Math.Sqrt(x * x + y * y);
+        if (m < 0.15f) { accX = 0; accY = 0; return; }
+        accX += x * sens;
+        accY += y * sens;
+        int ix = (int)accX, iy = (int)accY;
+        if (ix != 0 || iy != 0)
+        {
+            accX -= ix;
+            accY -= iy;
+            Win.Move(ix, iy);
+        }
+    }
+
+    bool B(int buttons, int idx)
+    {
+        int bit = Map == 1 ? SEQ[idx] : idx;
+        return bit >= 0 && ((buttons >> bit) & 1) != 0;
+    }
+
+    public void Apply(byte[] p)
+    {
+        int buttons = p[0] | (p[1] << 8);
+        int hat = p[2] & 0x0F;
+        var act = new HashSet<string>();
+        if (B(buttons, 0)) act.Add("A");
+        if (B(buttons, 1)) act.Add("B");
+        if (B(buttons, 3)) act.Add("X");
+        if (B(buttons, 4)) act.Add("Y");
+        if (B(buttons, 6)) act.Add("LB");
+        if (B(buttons, 7)) act.Add("RB");
+        if (B(buttons, 10)) act.Add("BACK");
+        if (B(buttons, 11)) act.Add("START");
+        if (B(buttons, 12)) act.Add("HOME");
+        if (B(buttons, 13)) act.Add("L3");
+        if (B(buttons, 14)) act.Add("R3");
+        if (hat == 7 || hat == 0 || hat == 1) act.Add("DPAD_UP");
+        if (hat == 1 || hat == 2 || hat == 3) act.Add("DPAD_RIGHT");
+        if (hat == 3 || hat == 4 || hat == 5) act.Add("DPAD_DOWN");
+        if (hat == 5 || hat == 6 || hat == 7) act.Add("DPAD_LEFT");
+        float lx = ((sbyte)p[3]) / 127f;
+        float ly = ((sbyte)p[4]) / 127f;
+        if (ly < -0.45f) act.Add("LSTICK_UP");
+        if (ly > 0.45f) act.Add("LSTICK_DOWN");
+        if (lx < -0.45f) act.Add("LSTICK_LEFT");
+        if (lx > 0.45f) act.Add("LSTICK_RIGHT");
+        if (p[7] > 100 || B(buttons, 9)) act.Add("RT");
+        if (p[8] > 100 || B(buttons, 8)) act.Add("LT");
+        rsx = ((sbyte)p[5]) / 127f;
+        rsy = ((sbyte)p[6]) / 127f;
+        foreach (var gone in cur.Where(a => !act.Contains(a)).ToList()) Press(gone, false);
+        foreach (var added in act.Where(b => !cur.Contains(b)).ToList()) Press(added, true);
+        cur = act;
+    }
+
+    public void ReleaseAll()
+    {
+        foreach (var n in cur.ToList()) Press(n, false);
+        cur.Clear();
+        rsx = 0;
+        rsy = 0;
+    }
+
+    public void Dispose() { timer.Dispose(); }
+}
+
 class MainForm : Form
 {
     const int PORT = 38400;
 
     readonly Label lblStatus;
     readonly TextBox log;
-    readonly CheckBox chkKm, chkPad;
+    readonly CheckBox chkKm, chkPad, chkPadKm;
     readonly ComboBox cmbMap;
     readonly Thread worker;
     readonly KbState kb = new();
     readonly MouseState ms = new();
     readonly PadState pad = new();
+    readonly PadKm padKm = new();
+    volatile bool padAsKm;
     volatile bool stop;
     volatile bool useKm = true;
     volatile bool usePad = true;
@@ -286,16 +481,18 @@ class MainForm : Form
             Font = new Font("Segoe UI", 13f, FontStyle.Bold),
             Padding = new Padding(8, 10, 0, 0)
         };
-        var opts = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 44, Padding = new Padding(6) };
+        var opts = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 76, Padding = new Padding(6) };
         chkKm = new CheckBox { Text = "Teclado y mouse", Checked = true, AutoSize = true };
         chkPad = new CheckBox { Text = "Mando virtual (Xbox 360)", Checked = true, AutoSize = true };
+        chkPadKm = new CheckBox { Text = "Mando como teclado y mouse (sin driver)", AutoSize = true };
         cmbMap = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230 };
         cmbMap.Items.AddRange(new object[] { "Botones: numeración Android", "Botones: numeración secuencial" });
         cmbMap.SelectedIndex = 0;
         chkKm.CheckedChanged += (s, e) => useKm = chkKm.Checked;
         chkPad.CheckedChanged += (s, e) => usePad = chkPad.Checked;
+        chkPadKm.CheckedChanged += (s, e) => { padAsKm = chkPadKm.Checked; if (!padAsKm) padKm.ReleaseAll(); };
         cmbMap.SelectedIndexChanged += (s, e) => map = cmbMap.SelectedIndex;
-        opts.Controls.AddRange(new Control[] { chkKm, chkPad, cmbMap });
+        opts.Controls.AddRange(new Control[] { chkKm, chkPad, chkPadKm, cmbMap });
 
         log = new TextBox
         {
@@ -311,7 +508,11 @@ class MainForm : Form
 
         pad.Start();
         if (pad.Error != null)
-            Log("Mando virtual no disponible. Instala ViGEmBus para usarlo (" + pad.Error + "). Teclado y mouse sí funcionan.");
+        {
+            chkPadKm.Checked = true;
+            Log("No hay mando virtual (falta el driver ViGEmBus o Windows no lo soporta): " + pad.Error);
+            Log("Se activó «Mando como teclado y mouse». Edita mapeo.txt (junto al .exe) para cambiar las teclas.");
+        }
 
         worker = new Thread(Run) { IsBackground = true };
         Shown += (s, e) => worker.Start();
@@ -321,6 +522,8 @@ class MainForm : Form
             try { cur?.Close(); } catch { }
             kb.ReleaseAll();
             ms.ReleaseAll();
+            padKm.ReleaseAll();
+            padKm.Dispose();
             pad.Dispose();
         };
     }
@@ -389,13 +592,18 @@ class MainForm : Form
         kb.ReleaseAll();
         ms.ReleaseAll();
         pad.Reset();
+        padKm.ReleaseAll();
     }
 
     void Dispatch(byte id, byte[] p)
     {
         if (id == 1 && p.Length >= 8 && useKm) kb.Apply(p);
         else if (id == 2 && p.Length >= 4 && useKm) ms.Apply(p);
-        else if (id == 3 && p.Length >= 9 && usePad) { pad.Map = map; pad.Apply(p); }
+        else if (id == 3 && p.Length >= 9)
+        {
+            if (padAsKm) { padKm.Map = map; padKm.Apply(p); }
+            else if (usePad) { pad.Map = map; pad.Apply(p); }
+        }
     }
 
     void Run()
