@@ -1,10 +1,8 @@
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
-using Nefarius.ViGEm.Client;
-using Nefarius.ViGEm.Client.Targets;
-using Nefarius.ViGEm.Client.Targets.Xbox360;
 
 namespace MandoBTPro;
 
@@ -171,29 +169,118 @@ class MouseState
     }
 }
 
-/// <summary>Mando virtual Xbox 360 (necesita el driver ViGEmBus).</summary>
-class PadState : IDisposable
+/// <summary>
+/// Mando virtual Xbox 360 o PlayStation 4 (DualShock 4) con el driver ViGEmBus.
+/// Usa reflexión para funcionar con distintas versiones de la librería Nefarius.ViGEm.Client.
+/// </summary>
+class PadVirtual : IDisposable
 {
-    ViGEmClient client;
-    IXbox360Controller pad;
+    readonly object gate = new();
+    object client, ctrl;
+    Type ctrlType;
+    MethodInfo mBtn, mSpecial, mAxis, mSlider, mDpad, mSubmit;
+    readonly Dictionary<string, object> cache = new();
     public string Error;
     public int Map;
+    public int Kind = -1;
+    public Action<string> OnFail;
     static readonly int[] SEQ = { 0, 1, -1, 2, 3, -1, 4, 5, 11, 12, 6, 7, 10, 8, 9 };
 
-    public void Start()
+    public bool Ok { get { lock (gate) return ctrl != null; } }
+
+    object K(Type t, string name)
     {
+        if (t == null) return null;
+        string key = t.FullName + "." + name;
+        if (cache.TryGetValue(key, out var v)) return v;
+        object r = null;
         try
         {
-            client = new ViGEmClient();
-            pad = client.CreateXbox360Controller();
-            pad.AutoSubmitReport = false;
-            pad.Connect();
+            if (t.IsEnum) r = Enum.Parse(t, name, true);
+            else
+            {
+                var f = t.GetField(name, BindingFlags.Public | BindingFlags.Static);
+                if (f != null) r = f.GetValue(null);
+                else
+                {
+                    var pr = t.GetProperty(name, BindingFlags.Public | BindingFlags.Static);
+                    if (pr != null) r = pr.GetValue(null);
+                }
+            }
         }
-        catch (Exception ex)
+        catch { r = null; }
+        cache[key] = r;
+        return r;
+    }
+
+    MethodInfo Find(string name, int n, Func<ParameterInfo[], bool> ok)
+    {
+        foreach (var m in ctrlType.GetMethods())
         {
-            Error = ex.Message;
-            pad = null;
+            if (m.Name != name) continue;
+            var ps = m.GetParameters();
+            if (ps.Length == n && ok(ps)) return m;
         }
+        return null;
+    }
+
+    static string Msg(Exception ex)
+    {
+        var e = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+        return e.GetType().Name + ": " + e.Message;
+    }
+
+    /// <summary>kind: 0 = Xbox 360, 1 = PlayStation 4 (DualShock 4)</summary>
+    public void Start(int kind)
+    {
+        lock (gate)
+        {
+            Stop();
+            Kind = kind;
+            Error = null;
+            try
+            {
+                var asm = Assembly.Load("Nefarius.ViGEm.Client");
+                var tClient = asm.GetType("Nefarius.ViGEm.Client.ViGEmClient", true);
+                client = Activator.CreateInstance(tClient);
+                var create = tClient.GetMethod(kind == 0 ? "CreateXbox360Controller" : "CreateDualShock4Controller", Type.EmptyTypes);
+                if (create == null) throw new InvalidOperationException("esta versión de la librería no tiene ese tipo de mando");
+                ctrl = create.Invoke(client, null);
+                ctrlType = ctrl.GetType();
+                string pre = kind == 0 ? "Xbox360" : "DualShock4";
+                mBtn = Find("SetButtonState", 2, ps => ps[1].ParameterType == typeof(bool) && ps[0].ParameterType.Name.StartsWith(pre + "Button"));
+                mAxis = Find("SetAxisValue", 2, ps => ps[0].ParameterType.Name.StartsWith(pre + "Axis"));
+                mSlider = Find("SetSliderValue", 2, ps => ps[0].ParameterType.Name.StartsWith(pre + "Slider"));
+                mSubmit = Find("SubmitReport", 0, ps => true);
+                mSpecial = null;
+                mDpad = null;
+                if (kind == 1)
+                {
+                    mSpecial = Find("SetSpecialButtonState", 2, ps => ps[1].ParameterType == typeof(bool))
+                        ?? Find("SetButtonState", 2, ps => ps[1].ParameterType == typeof(bool) && ps[0].ParameterType.Name.StartsWith("DualShock4SpecialButton"));
+                    mDpad = Find("SetDPadDirection", 1, ps => true);
+                }
+                if (mBtn == null || mAxis == null)
+                    throw new InvalidOperationException("esta versión de la librería no coincide con el programa");
+                var auto = ctrlType.GetProperty("AutoSubmitReport");
+                if (auto != null && auto.CanWrite && mSubmit != null) auto.SetValue(ctrl, false);
+                ctrlType.GetMethod("Connect", Type.EmptyTypes).Invoke(ctrl, null);
+            }
+            catch (Exception ex)
+            {
+                Error = Msg(ex) + "  (si habla de versión o driver, prueba la otra versión del programa)";
+                Stop();
+            }
+        }
+    }
+
+    void Stop()
+    {
+        try { if (ctrl != null) ctrlType.GetMethod("Disconnect", Type.EmptyTypes)?.Invoke(ctrl, null); } catch { }
+        try { (ctrl as IDisposable)?.Dispose(); } catch { }
+        try { (client as IDisposable)?.Dispose(); } catch { }
+        ctrl = null;
+        client = null;
     }
 
     bool B(int buttons, int idx)
@@ -202,54 +289,140 @@ class PadState : IDisposable
         return bit >= 0 && ((buttons >> bit) & 1) != 0;
     }
 
-    static short Ax(byte b, bool invert)
+    void Btn(string name, bool on)
     {
-        int v = (sbyte)b * 258;
-        if (invert) v = -v;
-        return (short)Math.Clamp(v, -32767, 32767);
+        if (mBtn == null) return;
+        var c = K(mBtn.GetParameters()[0].ParameterType, name);
+        if (c != null) mBtn.Invoke(ctrl, new object[] { c, on });
     }
+
+    void Special(string name, bool on)
+    {
+        if (mSpecial == null) return;
+        var c = K(mSpecial.GetParameters()[0].ParameterType, name);
+        if (c != null) mSpecial.Invoke(ctrl, new object[] { c, on });
+    }
+
+    void Axis(string name, int v)
+    {
+        if (mAxis == null) return;
+        var ps = mAxis.GetParameters();
+        var c = K(ps[0].ParameterType, name);
+        if (c != null) mAxis.Invoke(ctrl, new object[] { c, Convert.ChangeType(v, ps[1].ParameterType) });
+    }
+
+    void Slider(string name, int v)
+    {
+        if (mSlider == null) return;
+        var ps = mSlider.GetParameters();
+        var c = K(ps[0].ParameterType, name);
+        if (c != null) mSlider.Invoke(ctrl, new object[] { c, Convert.ChangeType(v, ps[1].ParameterType) });
+    }
+
+    void Submit() { mSubmit?.Invoke(ctrl, null); }
+
+    // Xbox: palanca -127..127 a -32767..32767 (Y invertida)
+    static int Ax(byte b, bool invert)
+    {
+        int v = ((sbyte)b) * 258;
+        if (invert) v = -v;
+        return Math.Clamp(v, -32767, 32767);
+    }
+
+    // PlayStation: palanca -127..127 a 0..255 (128 = centro, Y sin invertir)
+    static int St(byte b) => (((sbyte)b) + 127) * 255 / 254;
 
     public void Apply(byte[] p)
     {
-        if (pad == null) return;
+        string fail = null;
+        lock (gate)
+        {
+            if (ctrl == null) return;
+            try
+            {
+                if (Kind == 0) ApplyXbox(p); else ApplyDs4(p);
+            }
+            catch (Exception ex)
+            {
+                fail = Msg(ex);
+                Error = fail;
+                Stop();
+            }
+        }
+        if (fail != null) OnFail?.Invoke(fail);
+    }
+
+    void ApplyXbox(byte[] p)
+    {
         int buttons = p[0] | (p[1] << 8);
         int hat = p[2] & 0x0F;
+        Btn("A", B(buttons, 0));
+        Btn("B", B(buttons, 1));
+        Btn("X", B(buttons, 3));
+        Btn("Y", B(buttons, 4));
+        Btn("LeftShoulder", B(buttons, 6));
+        Btn("RightShoulder", B(buttons, 7));
+        Btn("Back", B(buttons, 10));
+        Btn("Start", B(buttons, 11));
+        Btn("Guide", B(buttons, 12));
+        Btn("LeftThumb", B(buttons, 13));
+        Btn("RightThumb", B(buttons, 14));
+        Btn("Up", hat == 7 || hat == 0 || hat == 1);
+        Btn("Right", hat == 1 || hat == 2 || hat == 3);
+        Btn("Down", hat == 3 || hat == 4 || hat == 5);
+        Btn("Left", hat == 5 || hat == 6 || hat == 7);
+        Axis("LeftThumbX", Ax(p[3], false));
+        Axis("LeftThumbY", Ax(p[4], true));
+        Axis("RightThumbX", Ax(p[5], false));
+        Axis("RightThumbY", Ax(p[6], true));
+        int rt = p[7] > 0 ? p[7] : (B(buttons, 9) ? 255 : 0);
+        int lt = p[8] > 0 ? p[8] : (B(buttons, 8) ? 255 : 0);
+        Slider("LeftTrigger", lt);
+        Slider("RightTrigger", rt);
+        Submit();
+    }
 
-        pad.SetButtonState(Xbox360Button.A, B(buttons, 0));
-        pad.SetButtonState(Xbox360Button.B, B(buttons, 1));
-        pad.SetButtonState(Xbox360Button.X, B(buttons, 3));
-        pad.SetButtonState(Xbox360Button.Y, B(buttons, 4));
-        pad.SetButtonState(Xbox360Button.LeftShoulder, B(buttons, 6));
-        pad.SetButtonState(Xbox360Button.RightShoulder, B(buttons, 7));
-        pad.SetButtonState(Xbox360Button.Back, B(buttons, 10));
-        pad.SetButtonState(Xbox360Button.Start, B(buttons, 11));
-        pad.SetButtonState(Xbox360Button.Guide, B(buttons, 12));
-        pad.SetButtonState(Xbox360Button.LeftThumb, B(buttons, 13));
-        pad.SetButtonState(Xbox360Button.RightThumb, B(buttons, 14));
+    static readonly string[] DPAD = { "North", "Northeast", "East", "Southeast", "South", "Southwest", "West", "Northwest" };
 
-        pad.SetButtonState(Xbox360Button.Up, hat == 7 || hat == 0 || hat == 1);
-        pad.SetButtonState(Xbox360Button.Right, hat == 1 || hat == 2 || hat == 3);
-        pad.SetButtonState(Xbox360Button.Down, hat == 3 || hat == 4 || hat == 5);
-        pad.SetButtonState(Xbox360Button.Left, hat == 5 || hat == 6 || hat == 7);
-
-        pad.SetAxisValue(Xbox360Axis.LeftThumbX, Ax(p[3], false));
-        pad.SetAxisValue(Xbox360Axis.LeftThumbY, Ax(p[4], true));
-        pad.SetAxisValue(Xbox360Axis.RightThumbX, Ax(p[5], false));
-        pad.SetAxisValue(Xbox360Axis.RightThumbY, Ax(p[6], true));
-
-        byte rt = p[7] > 0 ? p[7] : (B(buttons, 9) ? (byte)255 : (byte)0);
-        byte lt = p[8] > 0 ? p[8] : (B(buttons, 8) ? (byte)255 : (byte)0);
-        pad.SetSliderValue(Xbox360Slider.LeftTrigger, lt);
-        pad.SetSliderValue(Xbox360Slider.RightTrigger, rt);
-        pad.SubmitReport();
+    void ApplyDs4(byte[] p)
+    {
+        int buttons = p[0] | (p[1] << 8);
+        int hat = p[2] & 0x0F;
+        // Mismo orden que el perfil PlayStation del APK: abajo ✕, derecha ○, izquierda □, arriba △
+        Btn("Cross", B(buttons, 0));
+        Btn("Circle", B(buttons, 1));
+        Btn("Square", B(buttons, 3));
+        Btn("Triangle", B(buttons, 4));
+        Btn("ShoulderLeft", B(buttons, 6));
+        Btn("ShoulderRight", B(buttons, 7));
+        Btn("Share", B(buttons, 10));
+        Btn("Options", B(buttons, 11));
+        Btn("ThumbLeft", B(buttons, 13));
+        Btn("ThumbRight", B(buttons, 14));
+        int rt = p[7] > 0 ? p[7] : (B(buttons, 9) ? 255 : 0);
+        int lt = p[8] > 0 ? p[8] : (B(buttons, 8) ? 255 : 0);
+        Btn("TriggerLeft", lt > 100);
+        Btn("TriggerRight", rt > 100);
+        Special("Ps", B(buttons, 12));
+        if (mDpad != null)
+        {
+            var c = K(mDpad.GetParameters()[0].ParameterType, hat <= 7 ? DPAD[hat] : "None");
+            if (c != null) mDpad.Invoke(ctrl, new object[] { c });
+        }
+        Axis("LeftThumbX", St(p[3]));
+        Axis("LeftThumbY", St(p[4]));
+        Axis("RightThumbX", St(p[5]));
+        Axis("RightThumbY", St(p[6]));
+        Slider("LeftTrigger", lt);
+        Slider("RightTrigger", rt);
+        Submit();
     }
 
     public void Reset() => Apply(new byte[] { 0, 0, 8, 0, 0, 0, 0, 0, 0 });
 
     public void Dispose()
     {
-        try { pad?.Disconnect(); } catch { }
-        try { client?.Dispose(); } catch { }
+        lock (gate) Stop();
     }
 }
 
@@ -446,150 +619,32 @@ MOUSE_SENS=12
     public void Dispose() { timer.Dispose(); }
 }
 
-/// <summary>Joystick genérico virtual con vJoy (funciona en Windows 7 con vJoy 2.1.8).</summary>
-class PadVJoy : IDisposable
-{
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern bool vJoyEnabled();
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern int GetVJDStatus(uint rID);
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern bool AcquireVJD(uint rID);
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern void RelinquishVJD(uint rID);
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern bool ResetVJD(uint rID);
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern bool SetAxis(int value, uint rID, uint axis);
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern bool SetBtn(bool value, uint rID, byte nBtn);
-    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
-    static extern bool SetContPov(int value, uint rID, byte nPov);
-
-    const uint ID = 1;
-    public bool Ok;
-    public string Error;
-    public int Map;
-    static readonly int[] SEQ = { 0, 1, -1, 2, 3, -1, 4, 5, 11, 12, 6, 7, 10, 8, 9 };
-    readonly bool[] btn = new bool[16];
-    readonly int[] ax = new int[6];
-    int lastPov = -2;
-
-    public void Start()
-    {
-        try
-        {
-            foreach (var d in new[] { @"C:\Program Files\vJoy\x64", @"C:\Program Files\vJoy\x86", @"C:\Program Files (x86)\vJoy\x86" })
-            {
-                string f = Path.Combine(d, "vJoyInterface.dll");
-                if (File.Exists(f) && NativeLibrary.TryLoad(f, out _)) break;
-            }
-            if (!vJoyEnabled()) { Error = "vJoy no está instalado o no está activado"; return; }
-            int st = GetVJDStatus(ID);
-            if (st == 3) { Error = "no existe el dispositivo vJoy 1 (ábrelo en «Configure vJoy»)"; return; }
-            if (st == 2) { Error = "el dispositivo vJoy 1 está ocupado por otro programa"; return; }
-            if (st != 0 && !AcquireVJD(ID)) { Error = "no se pudo tomar el dispositivo vJoy 1"; return; }
-            ResetVJD(ID);
-            Array.Fill(ax, -1);
-            Ok = true;
-        }
-        catch (DllNotFoundException) { Error = "no se encontró vJoyInterface.dll (instala vJoy)"; }
-        catch (BadImageFormatException) { Error = "vJoy es de otra arquitectura (32 o 64 bits)"; }
-        catch (Exception ex) { Error = ex.Message; }
-    }
-
-    bool B(int buttons, int idx)
-    {
-        int bit = Map == 1 ? SEQ[idx] : idx;
-        return bit >= 0 && ((buttons >> bit) & 1) != 0;
-    }
-
-    static int St(byte b) => (((sbyte)b) + 127) * 32767 / 254;
-    static int Tr(int v) => v * 32767 / 255;
-
-    void Btn(int n, bool on)
-    {
-        if (btn[n] != on) { btn[n] = on; SetBtn(on, ID, (byte)n); }
-    }
-
-    void Axis(int i, uint usage, int v)
-    {
-        if (ax[i] != v) { ax[i] = v; SetAxis(v, ID, usage); }
-    }
-
-    public void Apply(byte[] p)
-    {
-        if (!Ok) return;
-        int buttons = p[0] | (p[1] << 8);
-        int hat = p[2] & 0x0F;
-        Btn(1, B(buttons, 0));
-        Btn(2, B(buttons, 1));
-        Btn(3, B(buttons, 3));
-        Btn(4, B(buttons, 4));
-        Btn(5, B(buttons, 6));
-        Btn(6, B(buttons, 7));
-        Btn(7, B(buttons, 10));
-        Btn(8, B(buttons, 11));
-        Btn(9, B(buttons, 13));
-        Btn(10, B(buttons, 14));
-        Btn(11, B(buttons, 12));
-        int lt = p[8] > 0 ? p[8] : (B(buttons, 8) ? 255 : 0);
-        int rt = p[7] > 0 ? p[7] : (B(buttons, 9) ? 255 : 0);
-        Btn(12, lt > 100);
-        Btn(13, rt > 100);
-        int pov = hat <= 7 ? hat * 4500 : -1;
-        if (pov != lastPov) { lastPov = pov; SetContPov(pov, ID, 1); }
-        Axis(0, 0x30, St(p[3]));
-        Axis(1, 0x31, St(p[4]));
-        Axis(2, 0x33, St(p[5]));
-        Axis(3, 0x34, St(p[6]));
-        Axis(4, 0x32, Tr(lt));
-        Axis(5, 0x35, Tr(rt));
-    }
-
-    public void Reset()
-    {
-        if (!Ok) return;
-        Apply(new byte[] { 0, 0, 8, 0, 0, 0, 0, 0, 0 });
-    }
-
-    public void Dispose()
-    {
-        if (Ok)
-        {
-            try { RelinquishVJD(ID); } catch { }
-            Ok = false;
-        }
-    }
-}
-
 class MainForm : Form
 {
     const int PORT = 38400;
 
     readonly Label lblStatus;
     readonly TextBox log;
-    readonly CheckBox chkKm, chkPad, chkPadKm, chkVJoy;
-    readonly ComboBox cmbMap;
+    readonly CheckBox chkKm, chkPad, chkPadKm;
+    readonly ComboBox cmbMap, cmbVirt;
     readonly Thread worker;
     readonly KbState kb = new();
     readonly MouseState ms = new();
-    readonly PadState pad = new();
+    readonly PadVirtual pad = new();
     readonly PadKm padKm = new();
-    readonly PadVJoy vjoy = new();
-    volatile bool padAsKm;
-    volatile bool useVJoy;
     volatile bool stop;
     volatile bool useKm = true;
     volatile bool usePad = true;
+    volatile bool padAsKm;
     volatile int map;
+    bool autoKm;
     TcpClient cur;
 
     public MainForm()
     {
         Text = "MandoBT-Pro";
-        Width = 600;
-        Height = 440;
+        Width = 640;
+        Height = 480;
         StartPosition = FormStartPosition.CenterScreen;
 
         lblStatus = new Label
@@ -602,32 +657,24 @@ class MainForm : Form
         };
         var opts = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 104, Padding = new Padding(6) };
         chkKm = new CheckBox { Text = "Teclado y mouse", Checked = true, AutoSize = true };
-        chkPad = new CheckBox { Text = "Mando virtual (Xbox 360)", Checked = true, AutoSize = true };
+        chkPad = new CheckBox { Text = "Mando virtual", Checked = true, AutoSize = true };
         chkPadKm = new CheckBox { Text = "Mando como teclado y mouse (sin driver)", AutoSize = true };
-        chkVJoy = new CheckBox { Text = "Mando genérico (vJoy, Windows 7)", AutoSize = true };
+        cmbVirt = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 270 };
+        cmbVirt.Items.AddRange(new object[] { "Mando virtual: Xbox 360", "Mando virtual: PlayStation 4 (DualShock 4)" });
+        cmbVirt.SelectedIndex = 0;
         cmbMap = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230 };
         cmbMap.Items.AddRange(new object[] { "Botones: numeración Android", "Botones: numeración secuencial" });
         cmbMap.SelectedIndex = 0;
         chkKm.CheckedChanged += (s, e) => useKm = chkKm.Checked;
         chkPad.CheckedChanged += (s, e) => usePad = chkPad.Checked;
-        chkPadKm.CheckedChanged += (s, e) => { padAsKm = chkPadKm.Checked; if (!padAsKm) padKm.ReleaseAll(); };
-        chkVJoy.CheckedChanged += (s, e) =>
+        chkPadKm.CheckedChanged += (s, e) =>
         {
-            if (chkVJoy.Checked && !vjoy.Ok)
-            {
-                vjoy.Start();
-                if (!vjoy.Ok)
-                {
-                    Log("vJoy no disponible: " + vjoy.Error);
-                    chkVJoy.Checked = false;
-                    return;
-                }
-            }
-            useVJoy = chkVJoy.Checked;
-            if (!useVJoy) vjoy.Reset();
+            padAsKm = chkPadKm.Checked;
+            if (!padAsKm) padKm.ReleaseAll();
         };
         cmbMap.SelectedIndexChanged += (s, e) => map = cmbMap.SelectedIndex;
-        opts.Controls.AddRange(new Control[] { chkKm, chkPad, chkPadKm, chkVJoy, cmbMap });
+        cmbVirt.SelectedIndexChanged += (s, e) => StartVirtual(cmbVirt.SelectedIndex);
+        opts.Controls.AddRange(new Control[] { chkKm, chkPad, chkPadKm, cmbVirt, cmbMap });
 
         log = new TextBox
         {
@@ -641,23 +688,12 @@ class MainForm : Form
         Controls.Add(opts);
         Controls.Add(lblStatus);
 
-        pad.Start();
-        if (pad.Error != null)
+        pad.OnFail = m =>
         {
-            Log("No hay mando Xbox virtual (falta el driver ViGEmBus o Windows no lo soporta): " + pad.Error);
-            vjoy.Start();
-            if (vjoy.Ok)
-            {
-                chkVJoy.Checked = true;
-                Log("Usando mando genérico vJoy (dispositivo 1).");
-            }
-            else
-            {
-                chkPadKm.Checked = true;
-                Log("vJoy no disponible: " + vjoy.Error);
-                Log("Se activó «Mando como teclado y mouse». Edita mapeo.txt (junto al .exe) para cambiar las teclas.");
-            }
-        }
+            Log("El mando virtual falló: " + m);
+            if (IsHandleCreated) BeginInvoke((Action)(() => { autoKm = true; chkPadKm.Checked = true; }));
+        };
+        StartVirtual(0);
 
         worker = new Thread(Run) { IsBackground = true };
         Shown += (s, e) => worker.Start();
@@ -669,9 +705,33 @@ class MainForm : Form
             ms.ReleaseAll();
             padKm.ReleaseAll();
             padKm.Dispose();
-            vjoy.Dispose();
             pad.Dispose();
         };
+    }
+
+    void StartVirtual(int kind)
+    {
+        pad.Start(kind);
+        string nombre = kind == 0 ? "Xbox 360" : "PlayStation 4 (DualShock 4)";
+        if (pad.Error != null)
+        {
+            Log("No se pudo crear el mando virtual " + nombre + ": " + pad.Error);
+            if (!chkPadKm.Checked)
+            {
+                autoKm = true;
+                chkPadKm.Checked = true;
+                Log("Se activó «Mando como teclado y mouse». Edita mapeo.txt (junto al .exe) para cambiar las teclas.");
+            }
+        }
+        else
+        {
+            Log("Mando virtual creado: " + nombre);
+            if (autoKm)
+            {
+                autoKm = false;
+                chkPadKm.Checked = false;
+            }
+        }
     }
 
     void Log(string m)
@@ -738,7 +798,6 @@ class MainForm : Form
         kb.ReleaseAll();
         ms.ReleaseAll();
         pad.Reset();
-        vjoy.Reset();
         padKm.ReleaseAll();
     }
 
@@ -749,7 +808,6 @@ class MainForm : Form
         else if (id == 3 && p.Length >= 9)
         {
             if (padAsKm) { padKm.Map = map; padKm.Apply(p); }
-            else if (useVJoy) { vjoy.Map = map; vjoy.Apply(p); }
             else if (usePad) { pad.Map = map; pad.Apply(p); }
         }
     }

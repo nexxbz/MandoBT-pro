@@ -7,8 +7,9 @@
     <Nullable>disable</Nullable>
     <AssemblyName>MandoBT-Pro</AssemblyName>
     <RootNamespace>MandoBTPro</RootNamespace>
+    <ViGEmVersion Condition="'$(ViGEmVersion)'==''">1.21.256</ViGEmVersion>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />
+    <PackageReference Include="Nefarius.ViGEm.Client" Version="$(ViGEmVersion)" />
   </ItemGroup>
 </Project>
