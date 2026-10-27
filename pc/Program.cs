@@ -446,20 +446,139 @@ MOUSE_SENS=12
     public void Dispose() { timer.Dispose(); }
 }
 
+/// <summary>Joystick genérico virtual con vJoy (funciona en Windows 7 con vJoy 2.1.8).</summary>
+class PadVJoy : IDisposable
+{
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern bool vJoyEnabled();
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern int GetVJDStatus(uint rID);
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern bool AcquireVJD(uint rID);
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern void RelinquishVJD(uint rID);
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern bool ResetVJD(uint rID);
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern bool SetAxis(int value, uint rID, uint axis);
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern bool SetBtn(bool value, uint rID, byte nBtn);
+    [DllImport("vJoyInterface.dll", CallingConvention = CallingConvention.Cdecl)]
+    static extern bool SetContPov(int value, uint rID, byte nPov);
+
+    const uint ID = 1;
+    public bool Ok;
+    public string Error;
+    public int Map;
+    static readonly int[] SEQ = { 0, 1, -1, 2, 3, -1, 4, 5, 11, 12, 6, 7, 10, 8, 9 };
+    readonly bool[] btn = new bool[16];
+    readonly int[] ax = new int[6];
+    int lastPov = -2;
+
+    public void Start()
+    {
+        try
+        {
+            foreach (var d in new[] { @"C:\Program Files\vJoy\x64", @"C:\Program Files\vJoy\x86", @"C:\Program Files (x86)\vJoy\x86" })
+            {
+                string f = Path.Combine(d, "vJoyInterface.dll");
+                if (File.Exists(f) && NativeLibrary.TryLoad(f, out _)) break;
+            }
+            if (!vJoyEnabled()) { Error = "vJoy no está instalado o no está activado"; return; }
+            int st = GetVJDStatus(ID);
+            if (st == 3) { Error = "no existe el dispositivo vJoy 1 (ábrelo en «Configure vJoy»)"; return; }
+            if (st == 2) { Error = "el dispositivo vJoy 1 está ocupado por otro programa"; return; }
+            if (st != 0 && !AcquireVJD(ID)) { Error = "no se pudo tomar el dispositivo vJoy 1"; return; }
+            ResetVJD(ID);
+            Array.Fill(ax, -1);
+            Ok = true;
+        }
+        catch (DllNotFoundException) { Error = "no se encontró vJoyInterface.dll (instala vJoy)"; }
+        catch (BadImageFormatException) { Error = "vJoy es de otra arquitectura (32 o 64 bits)"; }
+        catch (Exception ex) { Error = ex.Message; }
+    }
+
+    bool B(int buttons, int idx)
+    {
+        int bit = Map == 1 ? SEQ[idx] : idx;
+        return bit >= 0 && ((buttons >> bit) & 1) != 0;
+    }
+
+    static int St(byte b) => (((sbyte)b) + 127) * 32767 / 254;
+    static int Tr(int v) => v * 32767 / 255;
+
+    void Btn(int n, bool on)
+    {
+        if (btn[n] != on) { btn[n] = on; SetBtn(on, ID, (byte)n); }
+    }
+
+    void Axis(int i, uint usage, int v)
+    {
+        if (ax[i] != v) { ax[i] = v; SetAxis(v, ID, usage); }
+    }
+
+    public void Apply(byte[] p)
+    {
+        if (!Ok) return;
+        int buttons = p[0] | (p[1] << 8);
+        int hat = p[2] & 0x0F;
+        Btn(1, B(buttons, 0));
+        Btn(2, B(buttons, 1));
+        Btn(3, B(buttons, 3));
+        Btn(4, B(buttons, 4));
+        Btn(5, B(buttons, 6));
+        Btn(6, B(buttons, 7));
+        Btn(7, B(buttons, 10));
+        Btn(8, B(buttons, 11));
+        Btn(9, B(buttons, 13));
+        Btn(10, B(buttons, 14));
+        Btn(11, B(buttons, 12));
+        int lt = p[8] > 0 ? p[8] : (B(buttons, 8) ? 255 : 0);
+        int rt = p[7] > 0 ? p[7] : (B(buttons, 9) ? 255 : 0);
+        Btn(12, lt > 100);
+        Btn(13, rt > 100);
+        int pov = hat <= 7 ? hat * 4500 : -1;
+        if (pov != lastPov) { lastPov = pov; SetContPov(pov, ID, 1); }
+        Axis(0, 0x30, St(p[3]));
+        Axis(1, 0x31, St(p[4]));
+        Axis(2, 0x33, St(p[5]));
+        Axis(3, 0x34, St(p[6]));
+        Axis(4, 0x32, Tr(lt));
+        Axis(5, 0x35, Tr(rt));
+    }
+
+    public void Reset()
+    {
+        if (!Ok) return;
+        Apply(new byte[] { 0, 0, 8, 0, 0, 0, 0, 0, 0 });
+    }
+
+    public void Dispose()
+    {
+        if (Ok)
+        {
+            try { RelinquishVJD(ID); } catch { }
+            Ok = false;
+        }
+    }
+}
+
 class MainForm : Form
 {
     const int PORT = 38400;
 
     readonly Label lblStatus;
     readonly TextBox log;
-    readonly CheckBox chkKm, chkPad, chkPadKm;
+    readonly CheckBox chkKm, chkPad, chkPadKm, chkVJoy;
     readonly ComboBox cmbMap;
     readonly Thread worker;
     readonly KbState kb = new();
     readonly MouseState ms = new();
     readonly PadState pad = new();
     readonly PadKm padKm = new();
+    readonly PadVJoy vjoy = new();
     volatile bool padAsKm;
+    volatile bool useVJoy;
     volatile bool stop;
     volatile bool useKm = true;
     volatile bool usePad = true;
@@ -481,18 +600,34 @@ class MainForm : Form
             Font = new Font("Segoe UI", 13f, FontStyle.Bold),
             Padding = new Padding(8, 10, 0, 0)
         };
-        var opts = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 76, Padding = new Padding(6) };
+        var opts = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 104, Padding = new Padding(6) };
         chkKm = new CheckBox { Text = "Teclado y mouse", Checked = true, AutoSize = true };
         chkPad = new CheckBox { Text = "Mando virtual (Xbox 360)", Checked = true, AutoSize = true };
         chkPadKm = new CheckBox { Text = "Mando como teclado y mouse (sin driver)", AutoSize = true };
+        chkVJoy = new CheckBox { Text = "Mando genérico (vJoy, Windows 7)", AutoSize = true };
         cmbMap = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230 };
         cmbMap.Items.AddRange(new object[] { "Botones: numeración Android", "Botones: numeración secuencial" });
         cmbMap.SelectedIndex = 0;
         chkKm.CheckedChanged += (s, e) => useKm = chkKm.Checked;
         chkPad.CheckedChanged += (s, e) => usePad = chkPad.Checked;
         chkPadKm.CheckedChanged += (s, e) => { padAsKm = chkPadKm.Checked; if (!padAsKm) padKm.ReleaseAll(); };
+        chkVJoy.CheckedChanged += (s, e) =>
+        {
+            if (chkVJoy.Checked && !vjoy.Ok)
+            {
+                vjoy.Start();
+                if (!vjoy.Ok)
+                {
+                    Log("vJoy no disponible: " + vjoy.Error);
+                    chkVJoy.Checked = false;
+                    return;
+                }
+            }
+            useVJoy = chkVJoy.Checked;
+            if (!useVJoy) vjoy.Reset();
+        };
         cmbMap.SelectedIndexChanged += (s, e) => map = cmbMap.SelectedIndex;
-        opts.Controls.AddRange(new Control[] { chkKm, chkPad, chkPadKm, cmbMap });
+        opts.Controls.AddRange(new Control[] { chkKm, chkPad, chkPadKm, chkVJoy, cmbMap });
 
         log = new TextBox
         {
@@ -509,9 +644,19 @@ class MainForm : Form
         pad.Start();
         if (pad.Error != null)
         {
-            chkPadKm.Checked = true;
-            Log("No hay mando virtual (falta el driver ViGEmBus o Windows no lo soporta): " + pad.Error);
-            Log("Se activó «Mando como teclado y mouse». Edita mapeo.txt (junto al .exe) para cambiar las teclas.");
+            Log("No hay mando Xbox virtual (falta el driver ViGEmBus o Windows no lo soporta): " + pad.Error);
+            vjoy.Start();
+            if (vjoy.Ok)
+            {
+                chkVJoy.Checked = true;
+                Log("Usando mando genérico vJoy (dispositivo 1).");
+            }
+            else
+            {
+                chkPadKm.Checked = true;
+                Log("vJoy no disponible: " + vjoy.Error);
+                Log("Se activó «Mando como teclado y mouse». Edita mapeo.txt (junto al .exe) para cambiar las teclas.");
+            }
         }
 
         worker = new Thread(Run) { IsBackground = true };
@@ -524,6 +669,7 @@ class MainForm : Form
             ms.ReleaseAll();
             padKm.ReleaseAll();
             padKm.Dispose();
+            vjoy.Dispose();
             pad.Dispose();
         };
     }
@@ -592,6 +738,7 @@ class MainForm : Form
         kb.ReleaseAll();
         ms.ReleaseAll();
         pad.Reset();
+        vjoy.Reset();
         padKm.ReleaseAll();
     }
 
@@ -602,6 +749,7 @@ class MainForm : Form
         else if (id == 3 && p.Length >= 9)
         {
             if (padAsKm) { padKm.Map = map; padKm.Apply(p); }
+            else if (useVJoy) { vjoy.Map = map; vjoy.Apply(p); }
             else if (usePad) { pad.Map = map; pad.Apply(p); }
         }
     }
