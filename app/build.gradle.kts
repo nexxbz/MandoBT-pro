@@ -5,7 +5,7 @@ plugins {
 
 // Los pasa GitHub Actions: número de build (para las actualizaciones) y nombre del repo.
 val buildNumber = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
-val githubRepo = (project.findProperty("githubRepo") as String?) ?: "TU_USUARIO/TU_REPO"
+val githubRepo = (project.findProperty("githubRepo") as String?) ?: "nexxbz/MandoBT-pro"
 
 android {
     namespace = "com.mandobt"

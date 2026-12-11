@@ -7,7 +7,11 @@ import android.bluetooth.BluetoothHidDevice
 import android.bluetooth.BluetoothHidDeviceAppSdpSettings
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.Executors
@@ -66,43 +70,154 @@ object Hid {
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor()
 
+    private var receiverRegistered = false
     private var started = false
-    private var unsupported = false
+    var unsupported = false
+        private set
+    private var regAttempts = 0
     private var wantConnect = true
     private var attempts = 0
     private var lastPad = ByteArray(0)
+    private var lastKbd = ByteArray(8)
+    private var lastMouse = ByteArray(4)
     private var switching = false
     private var curMode = 0
+    private var pendingDevice: BluetoothDevice? = null
 
     var host: BluetoothDevice? = null
         private set
+    var connecting: BluetoothDevice? = null
+        private set
     var registered = false
         private set
+    var lastError: String? = null
+        private set
+    fun consumeError(): String? {
+        val e = lastError
+        lastError = null
+        return e
+    }
     var onState: (() -> Unit)? = null
     var mouseButtons = 0
 
-    private val retry = Runnable { autoReconnect() }
+    private val retryReconnect = Runnable { autoReconnect() }
+    private val retryReg = Runnable { registerNow() }
+
+    private val btReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    when (st) {
+                        BluetoothAdapter.STATE_ON -> {
+                            unsupported = false
+                            lastError = null
+                            started = false
+                            init(ctx)
+                        }
+                        BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                            main.removeCallbacks(retryReconnect)
+                            main.removeCallbacks(retryReg)
+                            proxy = null
+                            registered = false
+                            host = null
+                            connecting = null
+                            started = false
+                            notifyState()
+                        }
+                    }
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    val dev: BluetoothDevice? = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
+                    if (bond == BluetoothDevice.BOND_BONDED && dev != null && host == null) {
+                        main.postDelayed({ connect(dev) }, 600)
+                    }
+                }
+            }
+        }
+    }
 
     fun init(c: Context) {
-        if (started) return
         ctx = c.applicationContext
+        if (!receiverRegistered) {
+            receiverRegistered = true
+            val f = IntentFilter().apply {
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    ctx.registerReceiver(btReceiver, f, Context.RECEIVER_EXPORTED)
+                } else {
+                    ctx.registerReceiver(btReceiver, f)
+                }
+            } catch (_: Exception) { }
+        }
         curMode = Prefs.mode
         adapter = ctx.getSystemService(BluetoothManager::class.java)?.adapter
-        if (adapter?.isEnabled != true) { notifyState(); return }
+        if (adapter == null || !adapter!!.isEnabled) {
+            notifyState()
+            return
+        }
+        if (started && proxy != null) {
+            if (!registered && !unsupported) registerNow()
+            notifyState()
+            return
+        }
         started = true
-        adapter!!.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE)
+        unsupported = false
+        regAttempts = 0
+        val ok = try {
+            adapter!!.getProfileProxy(ctx, listener, BluetoothProfile.HID_DEVICE)
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) {
+            started = false
+            unsupported = true
+        }
         notifyState()
     }
 
+    fun retryInit(c: Context) {
+        ctx = c.applicationContext
+        main.removeCallbacks(retryReg)
+        main.removeCallbacks(retryReconnect)
+        unsupported = false
+        lastError = null
+        regAttempts = 0
+        val oldProxy = proxy
+        if (oldProxy != null) {
+            try {
+                if (registered) oldProxy.unregisterApp()
+            } catch (_: Exception) { }
+            try {
+                adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, oldProxy)
+            } catch (_: Exception) { }
+        }
+        proxy = null
+        registered = false
+        started = false
+        init(ctx)
+    }
+
+    fun isBtEnabled(): Boolean = adapter?.isEnabled == true
+
     private fun modeName() = when (curMode) {
-        0 -> "modo mando"
-        1 -> "teclado+mouse"
-        else -> "modo todo"
+        0 -> "Mando"
+        1 -> "Teclado+Mouse"
+        else -> "Todo"
     }
 
     fun status(): String {
         val s = btStatus()
-        return if (Usb.connected) "● USB conectado a la PC" + (if (host != null) " · BT activo" else "") else s
+        return if (Usb.connected) "USB conectado" + (if (host != null) " · BT activo" else "") else s
     }
 
     fun refresh() = notifyState()
@@ -110,41 +225,102 @@ object Hid {
     fun resetPad() { lastPad = ByteArray(0) }
 
     private fun btStatus(): String = when {
-        adapter == null && !started -> "Iniciando…"
-        adapter?.isEnabled != true -> "Bluetooth apagado: enciéndelo"
-        unsupported -> "Tu teléfono no soporta modo mando Bluetooth (HID)"
-        proxy == null || !registered -> "Iniciando perfil HID…"
-        host != null -> "● Conectado: ${host?.name ?: host?.address} · ${modeName()}"
-        else -> "○ Listo, sin conexión · ${modeName()}"
+        adapter == null -> "Bluetooth no disponible"
+        adapter?.isEnabled != true -> "Bluetooth apagado"
+        unsupported -> "HID no soportado o bloqueado"
+        proxy == null || !registered -> "Iniciando Bluetooth…"
+        host != null -> "Conectado a ${host?.name ?: host?.address}"
+        connecting != null -> "Conectando a ${connecting?.name ?: connecting?.address}…"
+        else -> "Listo (${modeName()})"
     }
 
-    fun bonded(): List<BluetoothDevice> = adapter?.bondedDevices?.toList() ?: emptyList()
+    fun bonded(): List<BluetoothDevice> = try {
+        adapter?.bondedDevices?.toList() ?: emptyList()
+    } catch (_: SecurityException) {
+        emptyList()
+    }
 
     fun connect(dev: BluetoothDevice) {
         wantConnect = true
         attempts = 0
+        lastError = null
         Prefs.lastMac = dev.address
-        host?.let { if (it.address != dev.address) proxy?.disconnect(it) }
-        proxy?.connect(dev)
+        main.removeCallbacks(retryReconnect)
+
+        val hp = proxy
+        if (hp == null || !registered) {
+            pendingDevice = dev
+            connecting = dev
+            notifyState()
+            if (::ctx.isInitialized) init(ctx)
+            return
+        }
+
+        val currentHost = host
+        if (currentHost != null && currentHost.address != dev.address) {
+            pendingDevice = dev
+            connecting = dev
+            notifyState()
+            try { hp.disconnect(currentHost) } catch (_: Exception) { }
+            main.postDelayed({
+                if (pendingDevice?.address == dev.address && host == null) {
+                    val d = pendingDevice
+                    pendingDevice = null
+                    if (d != null) doConnect(d)
+                }
+            }, 600)
+            return
+        }
+        doConnect(dev)
+    }
+
+    private fun doConnect(dev: BluetoothDevice) {
+        val hp = proxy ?: return
+        connecting = dev
+        notifyState()
+        val ok = try {
+            hp.connect(dev)
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) {
+            main.postDelayed({
+                if (host == null && connecting?.address == dev.address) {
+                    val retryOk = try { proxy?.connect(dev) == true } catch (_: Exception) { false }
+                    if (!retryOk) {
+                        connecting = null
+                        lastError = "No se pudo conectar desde el teléfono. Prueba conectar hacia este teléfono desde el menú Bluetooth de tu PC u otro dispositivo."
+                        notifyState()
+                    }
+                }
+            }, 700)
+        }
     }
 
     fun disconnect() {
         wantConnect = false
-        main.removeCallbacks(retry)
-        host?.let { proxy?.disconnect(it) }
+        pendingDevice = null
+        connecting = null
+        main.removeCallbacks(retryReconnect)
+        try {
+            host?.let { proxy?.disconnect(it) }
+        } catch (_: Exception) { }
+        notifyState()
     }
 
     /** Cambia el tipo de dispositivo. El otro equipo debe olvidar el emparejamiento y emparejar de nuevo. */
     fun setMode(m: Int) {
         Prefs.mode = m
         wantConnect = false
-        main.removeCallbacks(retry)
+        pendingDevice = null
+        connecting = null
+        main.removeCallbacks(retryReconnect)
         lastPad = ByteArray(0)
-        host?.let { proxy?.disconnect(it) }
+        try { host?.let { proxy?.disconnect(it) } } catch (_: Exception) { }
         val hp = proxy ?: return
         if (registered) {
             switching = true
-            hp.unregisterApp()
+            try { hp.unregisterApp() } catch (_: Exception) { switching = false; registerNow() }
         } else {
             registerNow()
         }
@@ -152,28 +328,46 @@ object Hid {
 
     private fun registerNow() {
         val hp = proxy ?: return
+        main.removeCallbacks(retryReg)
         curMode = Prefs.mode
         val sub: Byte = if (curMode == 0) 0x08.toByte() else BluetoothHidDevice.SUBCLASS1_COMBO
         val sdp = BluetoothHidDeviceAppSdpSettings(
             "MandoBT-Pro", "Mando, teclado y mouse", "MandoBT", sub, descriptor(curMode)
         )
-        unsupported = !hp.registerApp(sdp, null, null, exec, cb)
+        val ok = try {
+            hp.registerApp(sdp, null, null, exec, cb)
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) {
+            regAttempts++
+            if (regAttempts <= 3) {
+                try { hp.unregisterApp() } catch (_: Exception) { }
+                main.postDelayed(retryReg, 650)
+            } else {
+                unsupported = true
+            }
+        } else {
+            unsupported = false
+        }
         notifyState()
     }
 
     // ---------- Reconexión automática ----------
     private fun autoReconnect() {
-        if (!wantConnect || host != null || !registered) return
+        if (!wantConnect || host != null || !registered || connecting != null) return
         val mac = Prefs.lastMac ?: return
-        val dev = try { adapter?.getRemoteDevice(mac) } catch (e: Exception) { null } ?: return
+        val dev = try { adapter?.getRemoteDevice(mac) } catch (_: Exception) { null } ?: return
+        val isBonded = try { dev.bondState == BluetoothDevice.BOND_BONDED } catch (_: Exception) { false }
+        if (!isBonded) return
         attempts++
-        proxy?.connect(dev)
+        try { proxy?.connect(dev) } catch (_: Exception) { }
         scheduleReconnect()
     }
 
     private fun scheduleReconnect() {
-        main.removeCallbacks(retry)
-        if (wantConnect && host == null && attempts < 20) main.postDelayed(retry, 4000)
+        main.removeCallbacks(retryReconnect)
+        if (wantConnect && host == null && attempts < 12) main.postDelayed(retryReconnect, 4000)
     }
 
     private fun notifyState() { main.post { onState?.invoke() } }
@@ -182,6 +376,7 @@ object Hid {
         override fun onServiceConnected(profile: Int, p: BluetoothProfile) {
             if (profile != BluetoothProfile.HID_DEVICE) return
             proxy = p as BluetoothHidDevice
+            regAttempts = 0
             registerNow()
         }
 
@@ -190,60 +385,125 @@ object Hid {
             proxy = null
             registered = false
             host = null
+            connecting = null
             started = false
             notifyState()
-            main.postDelayed({ init(ctx) }, 2000)
+            if (::ctx.isInitialized && adapter?.isEnabled == true) {
+                main.postDelayed({ init(ctx) }, 2000)
+            }
         }
     }
 
     private val cb = object : BluetoothHidDevice.Callback() {
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             this@Hid.registered = registered
-            if (!registered && switching) {
+            if (registered) {
+                regAttempts = 0
+                unsupported = false
+                if (pluggedDevice != null) {
+                    host = pluggedDevice
+                    connecting = null
+                } else {
+                    val pend = pendingDevice
+                    pendingDevice = null
+                    if (pend != null) {
+                        main.post { doConnect(pend) }
+                    } else {
+                        main.post { attempts = 0; autoReconnect() }
+                    }
+                }
+            } else if (switching) {
                 switching = false
                 main.post { registerNow() }
-            } else if (registered) {
-                main.post { attempts = 0; autoReconnect() }
             }
             notifyState()
         }
 
         override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
             when (state) {
+                BluetoothProfile.STATE_CONNECTING -> {
+                    connecting = device
+                    lastError = null
+                }
                 BluetoothProfile.STATE_CONNECTED -> {
                     host = device
+                    connecting = null
+                    pendingDevice = null
+                    lastError = null
                     attempts = 0
                     lastPad = ByteArray(0)
-                    main.removeCallbacks(retry)
+                    main.removeCallbacks(retryReconnect)
                     Prefs.lastMac = device.address
+                    // Enviar reporte neutro inicial para que el host reconozca el dispositivo al instante
+                    main.postDelayed({
+                        if (host?.address == device.address) {
+                            pad(0, 8, 0, 0, 0, 0, 0, 0)
+                        }
+                    }, 150)
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (host?.address == device.address) host = null
-                    if (wantConnect) main.post { scheduleReconnect() }
+                    if (connecting?.address == device.address) connecting = null
+                    val pend = pendingDevice
+                    if (pend != null) {
+                        pendingDevice = null
+                        main.post { doConnect(pend) }
+                    } else if (wantConnect) {
+                        main.post { scheduleReconnect() }
+                    }
                 }
             }
             notifyState()
         }
 
         override fun onGetReport(device: BluetoothDevice, type: Byte, id: Byte, bufferSize: Int) {
-            proxy?.reportError(device, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ)
+            val hp = proxy ?: return
+            if (type == BluetoothHidDevice.REPORT_TYPE_INPUT) {
+                val rpt = when {
+                    curMode == 0 && id.toInt() == 1 ->
+                        if (lastPad.size == 9) lastPad else byteArrayOf(0, 0, 8, 0, 0, 0, 0, 0, 0)
+                    curMode == 1 && id.toInt() == 1 -> lastKbd
+                    curMode == 1 && id.toInt() == 2 -> lastMouse
+                    curMode == 2 && id.toInt() == 1 -> lastKbd
+                    curMode == 2 && id.toInt() == 2 -> lastMouse
+                    curMode == 2 && id.toInt() == 3 ->
+                        if (lastPad.size == 9) lastPad else byteArrayOf(0, 0, 8, 0, 0, 0, 0, 0, 0)
+                    else -> null
+                }
+                if (rpt != null) {
+                    try { hp.replyReport(device, type, id, rpt) } catch (_: Exception) { }
+                    return
+                }
+            }
+            try { hp.reportError(device, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ) } catch (_: Exception) { }
         }
 
         override fun onSetReport(device: BluetoothDevice, type: Byte, id: Byte, data: ByteArray?) {
-            proxy?.reportError(device, BluetoothHidDevice.ERROR_RSP_SUCCESS)
+            try { proxy?.reportError(device, BluetoothHidDevice.ERROR_RSP_SUCCESS) } catch (_: Exception) { }
+        }
+
+        override fun onSetProtocol(device: BluetoothDevice, protocol: Byte) {
+            // Aceptar cambio de protocolo (Boot/Report)
+        }
+
+        override fun onVirtualCableUnplug(device: BluetoothDevice) {
+            if (host?.address == device.address) host = null
+            if (connecting?.address == device.address) connecting = null
+            notifyState()
         }
     }
 
     // ---------- Envío de reportes ----------
     private fun send(id: Int, data: ByteArray) {
         val h = host ?: return
-        proxy?.sendReport(h, id, data)
+        try { proxy?.sendReport(h, id, data) } catch (_: Exception) { }
     }
 
     fun keyboard(mods: Int, keys: List<Int>) {
         val d = ByteArray(8)
         d[0] = mods.toByte()
         keys.take(6).forEachIndexed { i, k -> d[2 + i] = k.toByte() }
+        lastKbd = d
         Usb.send(1, d)
         if (curMode == 0) return
         send(1, d)
@@ -256,6 +516,7 @@ object Hid {
             val cy = y.coerceIn(-127, 127)
             val cw = w.coerceIn(-127, 127)
             val md = byteArrayOf(mouseButtons.toByte(), cx.toByte(), cy.toByte(), cw.toByte())
+            lastMouse = md
             Usb.send(2, md)
             if (curMode != 0) send(2, md)
             x -= cx; y -= cy; w -= cw

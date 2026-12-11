@@ -14,8 +14,7 @@ import java.net.URL
 import kotlin.concurrent.thread
 
 /**
- * Busca en GitHub (Releases) una versión más nueva y ofrece actualizar.
- * La versión nueva se publica sola cuando GitHub Actions compila (tag v1.0.N).
+ * Busca opcionalmente una versión más nueva cuando el usuario lo solicita desde el menú.
  */
 object Updater {
 
@@ -26,7 +25,7 @@ object Updater {
     fun check(act: Activity, manual: Boolean) {
         val repo = BuildConfig.GITHUB_REPO
         if (repo.isBlank() || repo.startsWith("TU_USUARIO")) {
-            if (manual) toast(act, "Esta versión no sabe de qué repositorio actualizarse. Instala la que compila GitHub Actions.")
+            if (manual) toast(act, "Versión actual: " + BuildConfig.VERSION_NAME)
             return
         }
         thread(isDaemon = true) {
@@ -37,7 +36,7 @@ object Updater {
                 c.connectTimeout = 8000
                 c.readTimeout = 8000
                 if (c.responseCode != 200) {
-                    if (manual) toast(act, "No se pudo consultar GitHub (código " + c.responseCode + "). El repositorio debe ser público y tener una versión publicada.")
+                    if (manual) toast(act, "Tienes la versión " + BuildConfig.VERSION_NAME + " (no hay actualizaciones publicadas)")
                     return@thread
                 }
                 val json = JSONObject(c.inputStream.bufferedReader().readText())
@@ -60,8 +59,8 @@ object Updater {
                 } else if (manual) {
                     toast(act, "Ya tienes la última versión (" + BuildConfig.VERSION_NAME + ")")
                 }
-            } catch (e: Exception) {
-                if (manual) toast(act, "No se pudo buscar actualizaciones: " + (e.message ?: e.javaClass.simpleName))
+            } catch (_: Exception) {
+                if (manual) toast(act, "Sin conexión para buscar actualizaciones (v" + BuildConfig.VERSION_NAME + ")")
             }
         }
     }

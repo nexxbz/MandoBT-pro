@@ -1,6 +1,7 @@
 package com.mandobt
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
@@ -11,17 +12,17 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.EditText
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -32,16 +33,13 @@ import android.widget.Toast
 
 class MainActivity : Activity() {
 
-    private val BG = Color.parseColor("#101216")
+    private val BG = Color.parseColor("#11151E")
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
     private lateinit var status: TextView
     private lateinit var panels: List<View>
     private lateinit var pad: GamepadView
-    private lateinit var presetBtn: Button
-    private lateinit var coverView: CoverView
-    private lateinit var editBtn: Button
     private lateinit var editTools: LinearLayout
 
     private val pressedKeys = LinkedHashSet<Int>()
@@ -54,12 +52,18 @@ class MainActivity : Activity() {
         super.onCreate(b)
         Prefs.init(this)
         Usb.start()
-        Updater.check(this, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
         Hid.onState = {
             status.text = Hid.status()
-            if (::coverView.isInitialized) coverView.invalidate()
+            Hid.consumeError()?.let { err ->
+                Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+            }
         }
         status.text = Hid.status()
         ensurePerms()
@@ -78,6 +82,7 @@ class MainActivity : Activity() {
         Hid.mouseButtons = 0
         Hid.mouse(0, 0, 0)
         pad.releaseAll()
+        pad.stopGyro()
     }
 
     override fun onDestroy() {
@@ -87,10 +92,13 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(f: Boolean) {
         super.onWindowFocusChanged(f)
-        if (f) window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+        if (f) {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+        }
     }
 
     // ---------- Permisos ----------
@@ -99,9 +107,15 @@ class MainActivity : Activity() {
 
     private fun ensurePerms() {
         if (Build.VERSION.SDK_INT >= 31) {
-            val need = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE)
-                .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-            if (need.isNotEmpty()) { requestPermissions(need.toTypedArray(), 1); return }
+            val need = arrayOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_SCAN
+            ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (need.isNotEmpty()) {
+                requestPermissions(need.toTypedArray(), 1)
+                return
+            }
         }
         Hid.init(this)
     }
@@ -113,42 +127,94 @@ class MainActivity : Activity() {
     }
 
     // ---------- UI ----------
-    private fun small(text: String, onClick: () -> Unit) = Button(this).apply {
+    private fun pillBg(colorHex: String = "#252D3F") = GradientDrawable().apply {
+        cornerRadius = dp(6).toFloat()
+        setColor(Color.parseColor(colorHex))
+    }
+
+    private fun small(text: String, bgHex: String = "#252D3F", onClick: () -> Unit) = Button(this).apply {
         this.text = text
         isAllCaps = false
         textSize = 12f
+        setTextColor(Color.WHITE)
+        background = pillBg(bgHex)
         minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-        setPadding(dp(10), 0, dp(10), 0)
+        setPadding(dp(12), dp(6), dp(12), dp(6))
         setOnClickListener { onClick() }
     }
 
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
-            setPadding(dp(12), dp(2), dp(12), dp(2))
-        }
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        status = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; maxLines = 1 }
-        bar.addView(status, lp(0, WRAP, 1f))
-        val menuBtn = small("☰") { }
-        menuBtn.textSize = 20f
-        menuBtn.setOnClickListener { showMenu(menuBtn) }
-        bar.addView(menuBtn)
+        val root = FrameLayout(this).apply { setBackgroundColor(BG) }
 
         val content = FrameLayout(this)
-        panels = listOf(gamepadPanel(), mousePanel(), keyboardPanel(), settingsPanel(), probePanel(), coverPanel())
+        panels = listOf(gamepadPanel(), mousePanel(), keyboardPanel(), settingsPanel(), probePanel())
         panels.forEach { content.addView(it, FrameLayout.LayoutParams(MATCH, MATCH)) }
+        root.addView(content, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        root.addView(bar, lp(MATCH, dp(40)))
-        root.addView(content, lp(MATCH, 0, 1f))
+        // Barra superior flotante y centrada como en la foto de referencia
+        val topOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(2))
+        }
+        val menuBtn = Button(this).apply {
+            text = "☰"
+            textSize = 17f
+            setTextColor(Color.WHITE)
+            background = pillBg("#262E40")
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(10), dp(2), dp(10), dp(2))
+            setOnClickListener { showMenu() }
+        }
+        bar.addView(menuBtn, lp(WRAP, dp(30)))
+
+        status = TextView(this).apply {
+            setTextColor(Color.parseColor("#E3E8F2"))
+            textSize = 13f
+            maxLines = 1
+            setPadding(dp(10), 0, dp(4), 0)
+        }
+        bar.addView(status, lp(WRAP, WRAP))
+        topOverlay.addView(bar, lp(WRAP, WRAP))
+
+        // Herramientas de edición (solo visibles al pulsar "Editar botones")
+        editTools = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        val m1 = small("Tamaño −") { pad.resize(-0.02f) }
+        val m2 = small("Tamaño +") { pad.resize(0.02f) }
+        val m3 = small("Restablecer") {
+            Presets.reset(pad.preset)
+            pad.controls = Presets.build(Prefs.base(pad.preset))
+        }
+        val m4 = small("Listo", "#3D63B8") { toggleEdit() }
+        listOf(m1, m2, m3, m4).forEach { b ->
+            val p = lp(WRAP, WRAP).apply { setMargins(dp(4), 0, dp(4), 0) }
+            editTools.addView(b, p)
+        }
+        topOverlay.addView(editTools, lp(WRAP, WRAP))
+
+        val topParams = FrameLayout.LayoutParams(WRAP, WRAP).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(4)
+        }
+        root.addView(topOverlay, topParams)
+
         setContentView(root)
-        show(5)
+        show(0)
     }
 
     private fun show(i: Int) {
         panels.forEachIndexed { j, v -> v.visibility = if (i == j) View.VISIBLE else View.GONE }
         probeActive = (i == 4)
+        if (i != 0 && pad.editMode) toggleEdit()
         val m = Prefs.mode
         if (!Usb.connected && ((i == 0 && m == 1) || ((i == 1 || i == 2) && m == 0)))
             Toast.makeText(this, "Este panel no se envía en el modo actual. Cámbialo en Ajustes.", Toast.LENGTH_LONG).show()
@@ -163,7 +229,7 @@ class MainActivity : Activity() {
         probeText = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 13f
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(16), dp(44), dp(16), dp(16))
             text = "PROBADOR\n\nAbre esta pantalla en el teléfono RECEPTOR y toca botones y gatillos desde el otro teléfono. Aquí aparecerán los números que Android recibe."
         }
         return ScrollView(this).apply { addView(probeText) }
@@ -212,17 +278,27 @@ class MainActivity : Activity() {
             .setMessage("1) En el teléfono: Ajustes > Opciones de desarrollador > Depuración USB (activar).\n" +
                 "2) Conecta el cable USB a la PC y acepta «Permitir depuración USB».\n" +
                 "3) En la PC abre MandoBT-Pro.exe.\n" +
-                "4) Deja esta app abierta. Arriba debe decir «USB conectado a la PC».\n\n" +
+                "4) Deja esta app abierta. Arriba debe decir «USB conectado».\n\n" +
                 "Mientras el USB esté conectado, el mando, el teclado y el mouse de esta app controlan la PC.")
             .setPositiveButton("Entendido", null).show()
     }
 
+    @SuppressLint("MissingPermission")
     private fun makeVisible() {
-        startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
-            .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300))
+        if (Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED) {
+            ensurePerms()
+            return
+        }
+        try {
+            startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300))
+        } catch (_: Exception) {
+            Toast.makeText(this, "Abre Ajustes > Bluetooth para hacerlo visible", Toast.LENGTH_SHORT).show()
+        }
     }
 
-    private fun showMenu(anchor: View) {
+    private fun showMenu() {
         val labels = ArrayList<String>()
         val actions = ArrayList<() -> Unit>()
         fun item(label: String, action: () -> Unit) {
@@ -234,30 +310,72 @@ class MainActivity : Activity() {
         item("Teclado") { show(2) }
         item("Consola: " + Prefs.base(Prefs.preset)) { consoleDialog() }
         item("Mis perfiles (" + Prefs.preset + ")") { profileDialog() }
-        item("Editar botones") { show(0); if (!pad.editMode) toggleEdit() }
+        item(if (pad.editMode) "Terminar edición" else "Editar botones") { show(0); toggleEdit() }
         item("Sensibilidad y ajustes") { show(3) }
         item("Conectar / desconectar") { connectDialog() }
         item("Hacer visible (emparejar)") { makeVisible() }
         item("Conexión USB con la PC") { usbHelp() }
         item("Probador de entradas (teléfono receptor)") { show(4) }
         item("Buscar actualización (v" + BuildConfig.VERSION_NAME + ")") { Updater.check(this, true) }
-        item("Portada") { show(5) }
         AlertDialog.Builder(this).setTitle(Hid.status())
             .setItems(labels.toTypedArray()) { _, i -> actions[i]() }
             .show()
     }
 
     // ---------- Conexión ----------
+    @SuppressLint("MissingPermission")
     private fun connectDialog() {
+        if (!hasBtPerm()) {
+            ensurePerms()
+            return
+        }
+        if (!Hid.isBtEnabled()) {
+            AlertDialog.Builder(this)
+                .setTitle("Bluetooth apagado")
+                .setMessage("Enciende el Bluetooth para conectar con tu PC o teléfono.")
+                .setPositiveButton("Encender Bluetooth") { _, _ ->
+                    try {
+                        startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                    } catch (_: Exception) {
+                        startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS))
+                    }
+                }
+                .setNegativeButton("Cancelar", null)
+                .show()
+            return
+        }
+        if (!Hid.registered || Hid.unsupported) {
+            Hid.retryInit(this)
+        }
         val list = Hid.bonded()
         val b = AlertDialog.Builder(this).setTitle("Conectar a PC o teléfono")
         if (list.isEmpty()) {
-            b.setMessage("No hay dispositivos emparejados.\n\n1) Toca «Visible».\n2) En tu PC/teléfono busca dispositivos Bluetooth y empareja con este teléfono.\n3) Vuelve aquí y toca «Conectar».")
+            b.setMessage(
+                "No hay dispositivos emparejados.\n\n" +
+                "1) Toca «Hacer visible».\n" +
+                "2) En tu PC u otro teléfono busca este dispositivo por Bluetooth y emparéjalo.\n" +
+                "3) Si ya estaba emparejado antes y no conecta, olvida el emparejamiento en ambos equipos y vuelve a emparejar con esta app abierta."
+            )
+            b.setNeutralButton("Hacer visible") { _, _ -> makeVisible() }
         } else {
-            val items = (list.map { it.name ?: it.address } + "Desconectar").toTypedArray()
-            b.setItems(items) { _, i -> if (i < list.size) Hid.connect(list[i]) else Hid.disconnect() }
+            val activeAddr = Hid.host?.address
+            val labels = list.map { dev ->
+                val name = dev.name ?: dev.address
+                if (dev.address == activeAddr) "● $name (conectado)" else name
+            } + listOf("Desconectar", "Reintentar servicio HID")
+            b.setItems(labels.toTypedArray()) { _, i ->
+                when {
+                    i < list.size -> Hid.connect(list[i])
+                    i == list.size -> Hid.disconnect()
+                    else -> {
+                        Hid.retryInit(this)
+                        Toast.makeText(this, "Reiniciando perfil Bluetooth HID…", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            b.setNeutralButton("Hacer visible") { _, _ -> makeVisible() }
         }
-        b.setPositiveButton("Ajustes Bluetooth") { _, _ ->
+        b.setPositiveButton("Ajustes BT") { _, _ ->
             startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS))
         }
         b.show()
@@ -268,35 +386,13 @@ class MainActivity : Activity() {
         pad = GamepadView(this)
         pad.preset = Prefs.preset
         pad.controls = Presets.load(pad.preset)
-
-        presetBtn = small("Perfil: " + pad.preset) { profileDialog() }
-        editBtn = small("Editar botones") { toggleEdit() }
-        editTools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; visibility = View.GONE }
-        editTools.addView(small("Tamaño −") { pad.resize(-0.02f) })
-        editTools.addView(small("Tamaño +") { pad.resize(0.02f) })
-        editTools.addView(small("Restablecer") {
-            Presets.reset(pad.preset)
-            pad.controls = Presets.build(Prefs.base(pad.preset))
-        })
-
-        val tb = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        tb.addView(presetBtn); tb.addView(editBtn); tb.addView(editTools)
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(tb, lp(MATCH, dp(36)))
-        col.addView(pad, lp(MATCH, 0, 1f))
-        return col
+        return pad
     }
 
     private fun toggleEdit() {
         pad.editMode = !pad.editMode
-        editBtn.text = if (pad.editMode) "Listo" else "Editar botones"
         editTools.visibility = if (pad.editMode) View.VISIBLE else View.GONE
         if (!pad.editMode) Presets.save(pad.preset, pad.controls)
-    }
-
-    private fun coverPanel(): View {
-        coverView = CoverView(this) { show(0) }
-        return coverView
     }
 
     private fun consoleDialog() {
@@ -315,7 +411,6 @@ class MainActivity : Activity() {
         Prefs.preset = n
         pad.preset = n
         pad.controls = Presets.load(n)
-        presetBtn.text = "Perfil: $n"
     }
 
     private fun profileDialog() {
@@ -391,7 +486,10 @@ class MainActivity : Activity() {
 
     // ---------- Panel Mouse ----------
     private fun mousePanel(): View {
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(38), 0, 0)
+        }
         col.addView(TouchpadView(this), lp(MATCH, 0, 1f))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf("Clic izquierdo" to 1, "Clic medio" to 4, "Clic derecho" to 2).forEach { (t, bit) ->
@@ -403,7 +501,8 @@ class MainActivity : Activity() {
                 }
                 true
             }
-            row.addView(btn, lp(0, dp(44), 1f))
+            val p = lp(0, dp(44), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+            row.addView(btn, p)
         }
         col.addView(row, lp(MATCH, WRAP))
         return col
@@ -416,7 +515,7 @@ class MainActivity : Activity() {
 
     private fun keyBg(on: Boolean) = GradientDrawable().apply {
         cornerRadius = dp(6).toFloat()
-        setColor(Color.parseColor(if (on) "#2F6FD6" else "#3A3F47"))
+        setColor(Color.parseColor(if (on) "#2F6FD6" else "#2B3346"))
     }
 
     private fun keyboardPanel(): View {
@@ -437,7 +536,10 @@ class MainActivity : Activity() {
         rows += listOf(K("Ctrl", 0x01, 1.4f, true), K("Win", 0x08, 1.4f, true), K("Alt", 0x04, 1.4f, true),
             K("Espacio", 0x2C, 6f), K("←", 0x50), K("↓", 0x51), K("→", 0x4F))
 
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(40), dp(8), dp(4))
+        }
         for (r in rows) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (k in r) {
@@ -515,13 +617,16 @@ class MainActivity : Activity() {
     }
 
     private fun settingsPanel(): View {
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(38), 0, dp(16))
+        }
         col.addView(radioGroup("Modo del dispositivo Bluetooth",
             listOf("Solo mando (recomendado para juegos)", "Teclado + mouse", "Todo junto (mando + teclado + mouse)"),
             Prefs.mode) { m ->
             Hid.setMode(m)
             AlertDialog.Builder(this).setTitle("Modo cambiado")
-                .setMessage("Ahora, en tu PC o en el otro teléfono, ELIMINA (olvidar) el emparejamiento con este teléfono y vuelve a emparejar (toca «Visible»). Si no, seguirá usando el tipo de dispositivo anterior.")
+                .setMessage("Ahora, en tu PC o en el otro teléfono, ELIMINA (olvidar) el emparejamiento con este teléfono y vuelve a emparejar (toca «Hacer visible»). Si no, seguirá usando el tipo de dispositivo anterior.")
                 .setPositiveButton("Entendido", null).show()
         })
         col.addView(radioGroup("Gatillos L2 / R2 (para disparar)",
