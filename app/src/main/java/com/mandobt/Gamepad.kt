@@ -239,7 +239,13 @@ class GamepadView(ctx: Context) : View(ctx) {
     private val SEQ = intArrayOf(0, 1, -1, 2, 3, -1, 4, 5, 11, 12, 6, 7, 10, 8, 9)
 
     private fun bit(i: Int): Int {
-        val b = if (Prefs.btnMap == 1) SEQ[i] else i
+        var k = i
+        if (Prefs.switchLabels && Prefs.base(preset) == "Switch") {
+            // Diseño Nintendo: A a la derecha, B abajo, X arriba, Y a la izquierda.
+            // Cada botón manda la letra que dice.
+            k = when (i) { 0 -> 1; 1 -> 0; 3 -> 4; 4 -> 3; else -> i }
+        }
+        val b = if (Prefs.btnMap == 1) SEQ[k] else k
         return if (b < 0) 0 else 1 shl b
     }
 

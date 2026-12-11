@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var panels: List<View>
     private lateinit var pad: GamepadView
     private lateinit var presetBtn: Button
+    private lateinit var coverView: CoverView
     private lateinit var editBtn: Button
     private lateinit var editTools: LinearLayout
 
@@ -53,9 +54,13 @@ class MainActivity : Activity() {
         super.onCreate(b)
         Prefs.init(this)
         Usb.start()
+        Updater.check(this, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
-        Hid.onState = { status.text = Hid.status() }
+        Hid.onState = {
+            status.text = Hid.status()
+            if (::coverView.isInitialized) coverView.invalidate()
+        }
         status.text = Hid.status()
         ensurePerms()
     }
@@ -132,13 +137,13 @@ class MainActivity : Activity() {
         bar.addView(menuBtn)
 
         val content = FrameLayout(this)
-        panels = listOf(gamepadPanel(), mousePanel(), keyboardPanel(), settingsPanel(), probePanel())
+        panels = listOf(gamepadPanel(), mousePanel(), keyboardPanel(), settingsPanel(), probePanel(), coverPanel())
         panels.forEach { content.addView(it, FrameLayout.LayoutParams(MATCH, MATCH)) }
 
         root.addView(bar, lp(MATCH, dp(40)))
         root.addView(content, lp(MATCH, 0, 1f))
         setContentView(root)
-        show(0)
+        show(5)
     }
 
     private fun show(i: Int) {
@@ -218,26 +223,28 @@ class MainActivity : Activity() {
     }
 
     private fun showMenu(anchor: View) {
-        val pm = android.widget.PopupMenu(this, anchor)
-        val m = pm.menu
-        m.add(0, 1, 0, "Conectar / desconectar")
-        m.add(0, 2, 1, "Hacer visible (emparejar)")
-        m.add(0, 3, 1, "Ayuda: conexión USB con la PC")
-        m.add(0, 10, 2, "Mando")
-        m.add(0, 11, 3, "Mouse")
-        m.add(0, 12, 4, "Teclado")
-        m.add(0, 13, 5, "Ajustes")
-        m.add(0, 14, 6, "Probador de entradas (teléfono receptor)")
-        pm.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                1 -> connectDialog()
-                2 -> makeVisible()
-                3 -> usbHelp()
-                else -> show(item.itemId - 10)
-            }
-            true
+        val labels = ArrayList<String>()
+        val actions = ArrayList<() -> Unit>()
+        fun item(label: String, action: () -> Unit) {
+            labels.add(label)
+            actions.add(action)
         }
-        pm.show()
+        item("Mando") { show(0) }
+        item("Mouse") { show(1) }
+        item("Teclado") { show(2) }
+        item("Consola: " + Prefs.base(Prefs.preset)) { consoleDialog() }
+        item("Mis perfiles (" + Prefs.preset + ")") { profileDialog() }
+        item("Editar botones") { show(0); if (!pad.editMode) toggleEdit() }
+        item("Sensibilidad y ajustes") { show(3) }
+        item("Conectar / desconectar") { connectDialog() }
+        item("Hacer visible (emparejar)") { makeVisible() }
+        item("Conexión USB con la PC") { usbHelp() }
+        item("Probador de entradas (teléfono receptor)") { show(4) }
+        item("Buscar actualización (v" + BuildConfig.VERSION_NAME + ")") { Updater.check(this, true) }
+        item("Portada") { show(5) }
+        AlertDialog.Builder(this).setTitle(Hid.status())
+            .setItems(labels.toTypedArray()) { _, i -> actions[i]() }
+            .show()
     }
 
     // ---------- Conexión ----------
@@ -285,6 +292,23 @@ class MainActivity : Activity() {
         editBtn.text = if (pad.editMode) "Listo" else "Editar botones"
         editTools.visibility = if (pad.editMode) View.VISIBLE else View.GONE
         if (!pad.editMode) Presets.save(pad.preset, pad.controls)
+    }
+
+    private fun coverPanel(): View {
+        coverView = CoverView(this) { show(0) }
+        return coverView
+    }
+
+    private fun consoleDialog() {
+        if (pad.editMode) toggleEdit()
+        AlertDialog.Builder(this).setTitle("Consola del perfil «" + pad.preset + "»")
+            .setItems(Presets.names.toTypedArray()) { _, i ->
+                val n = Presets.names[i]
+                Prefs.setBase(pad.preset, n)
+                Prefs.saveLayout(pad.preset, null)
+                pad.controls = Presets.load(pad.preset)
+                Toast.makeText(this, "Diseño de " + n + " aplicado", Toast.LENGTH_SHORT).show()
+            }.show()
     }
 
     private fun selectProfile(n: String) {
@@ -510,6 +534,13 @@ class MainActivity : Activity() {
         col.addView(seek("Velocidad de scroll", { Prefs.scrollSpeed }, { Prefs.scrollSpeed = it }))
         col.addView(seek("Sensibilidad de los sticks", { Prefs.stickSens }, { Prefs.stickSens = it }))
         col.addView(seek("Zona muerta de los sticks", { Prefs.deadzone }, { Prefs.deadzone = it }))
+        col.addView(Switch(this).apply {
+            text = "Switch: cada botón manda la letra que dice (A=A, B=B, X=X, Y=Y)"
+            setTextColor(Color.WHITE)
+            isChecked = Prefs.switchLabels
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setOnCheckedChangeListener { _, c -> Prefs.switchLabels = c }
+        })
         col.addView(Switch(this).apply {
             text = "Vibración al tocar"
             setTextColor(Color.WHITE)

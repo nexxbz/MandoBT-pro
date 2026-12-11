@@ -52,6 +52,11 @@ object Prefs {
         get() = sp.getInt("trig", 0)
         set(v) { sp.edit().putInt("trig", v).apply() }
 
+    /** En perfiles Switch: cada botón manda la letra que dice (A=A, B=B, X=X, Y=Y) */
+    var switchLabels: Boolean
+        get() = sp.getBoolean("swlabels", true)
+        set(v) { sp.edit().putBoolean("swlabels", v).apply() }
+
     /** Perfil actual (nombre) */
     var preset: String
         get() = sp.getString("preset", "Xbox") ?: "Xbox"
