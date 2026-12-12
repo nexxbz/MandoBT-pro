@@ -16,7 +16,6 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -72,6 +71,7 @@ object Presets {
             l += Ctl("SL", T_STICK_L, "", 0.170f, 0.470f, 0.390f)
             l += Ctl("DPAD", T_DPAD, "", 0.370f, 0.760f, 0.370f, -1, false, Color.parseColor("#444C5C"))
         }
+        l += Ctl("GIRO", T_GYRO, "GIRO", 0.095f, 0.835f, 0.115f, -1, false, btnCol)
         l += Ctl("SR", T_STICK_R, "", 0.640f, 0.760f, 0.370f)
 
         // L3 y R3 separados arriba de las palancas
@@ -295,7 +295,21 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
                 if (m > 1f) { vx /= m; vy /= m }
                 vec[k] = floatArrayOf(vx, vy)
             }
-            T_DPAD -> hat = hatFrom(x - cx(k), y - cy(k), d)
+            T_DPAD -> {
+                val dx = x - cx(k)
+                val dy = y - cy(k)
+                if (hat == 8) {
+                    hat = hatFrom(dx, dy, d)
+                } else {
+                    // Histéresis: solo cambiar de flecha si el dedo se mueve claramente a otro brazo
+                    val switchDist = d * 0.24f
+                    if (abs(dy) >= switchDist && abs(dy) > abs(dx) * 1.6f) {
+                        hat = if (dy < 0f) 0 else 4
+                    } else if (abs(dx) >= switchDist && abs(dx) > abs(dy) * 1.6f) {
+                        hat = if (dx > 0f) 2 else 6
+                    }
+                }
+            }
         }
     }
 
