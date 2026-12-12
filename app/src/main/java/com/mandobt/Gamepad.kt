@@ -72,7 +72,6 @@ object Presets {
             l += Ctl("SL", T_STICK_L, "", 0.170f, 0.470f, 0.390f)
             l += Ctl("DPAD", T_DPAD, "", 0.370f, 0.760f, 0.370f, -1, false, Color.parseColor("#444C5C"))
         }
-        l += Ctl("GIRO", T_GYRO, "GIRO", 0.095f, 0.835f, 0.115f, -1, false, btnCol)
         l += Ctl("SR", T_STICK_R, "", 0.640f, 0.760f, 0.370f)
 
         // L3 y R3 separados arriba de las palancas
@@ -334,18 +333,12 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
     }
 
     private fun hatFrom(dx: Float, dy: Float, d: Float): Int {
-        if (hypot(dx, dy) < d * 0.14f) return 8
-        var a = Math.toDegrees(atan2(dx.toDouble(), (-dy).toDouble()))
-        if (a < 0) a += 360.0
-        return when {
-            a >= 330.0 || a < 30.0 -> 0
-            a < 60.0 -> 1
-            a < 120.0 -> 2
-            a < 150.0 -> 3
-            a < 210.0 -> 4
-            a < 240.0 -> 5
-            a < 300.0 -> 6
-            else -> 7
+        val dead = d * 0.16f
+        if (abs(dx) < dead && abs(dy) < dead) return 8
+        return if (abs(dy) >= abs(dx)) {
+            if (dy < 0f) 0 else 4
+        } else {
+            if (dx > 0f) 2 else 6
         }
     }
 
