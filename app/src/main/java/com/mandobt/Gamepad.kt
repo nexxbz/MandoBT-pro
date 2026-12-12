@@ -60,24 +60,24 @@ object Presets {
         l += Ctl("R2", T_TRIG_R, lab("RT", "R2", "ZR"), 0.875f, 0.145f, 0.155f, -1, true, btnCol, 1.75f)
 
         // Centro: Back/Start/Home, Share/Options/PS, -/+/⌂, Select/Start/Mode
-        l += Ctl("SEL", T_BTN, (if (gn) "Select" else lab("Back", "Share", "−")), 0.435f, 0.255f, 0.105f, 10, true, btnCol, 1.60f)
-        l += Ctl("STA", T_BTN, (if (gn) "Start" else lab("Start", "Options", "+")), 0.565f, 0.255f, 0.105f, 11, true, btnCol, 1.60f)
-        l += Ctl("HOME", T_BTN, (if (gn) "Mode" else lab("Home", "PS", "⌂")), 0.500f, 0.435f, 0.125f, 12, false, btnCol)
-
-        // L3 y R3 sobre las palancas
-        l += Ctl("L3", T_BTN, "L3", 0.435f, 0.595f, 0.115f, 13, false, btnCol)
-        l += Ctl("R3", T_BTN, "R3", 0.565f, 0.595f, 0.115f, 14, false, btnCol)
+        l += Ctl("SEL", T_BTN, (if (gn) "Select" else lab("Back", "Share", "−")), 0.435f, 0.235f, 0.105f, 10, true, btnCol, 1.60f)
+        l += Ctl("STA", T_BTN, (if (gn) "Start" else lab("Start", "Options", "+")), 0.565f, 0.235f, 0.105f, 11, true, btnCol, 1.60f)
+        l += Ctl("HOME", T_BTN, (if (gn) "Mode" else lab("Home", "PS", "⌂")), 0.500f, 0.405f, 0.125f, 12, false, btnCol)
 
         // Cruceta (flecha en cruz clásica) y palanca izquierda (intercambiadas en PlayStation)
         if (ps) {
             l += Ctl("DPAD", T_DPAD, "", 0.170f, 0.470f, 0.390f, -1, false, Color.parseColor("#444C5C"))
-            l += Ctl("SL", T_STICK_L, "", 0.375f, 0.755f, 0.375f)
+            l += Ctl("SL", T_STICK_L, "", 0.370f, 0.760f, 0.370f)
         } else {
             l += Ctl("SL", T_STICK_L, "", 0.170f, 0.470f, 0.390f)
-            l += Ctl("DPAD", T_DPAD, "", 0.375f, 0.755f, 0.375f, -1, false, Color.parseColor("#444C5C"))
+            l += Ctl("DPAD", T_DPAD, "", 0.370f, 0.760f, 0.370f, -1, false, Color.parseColor("#444C5C"))
         }
         l += Ctl("GIRO", T_GYRO, "GIRO", 0.095f, 0.835f, 0.115f, -1, false, btnCol)
-        l += Ctl("SR", T_STICK_R, "", 0.635f, 0.755f, 0.375f)
+        l += Ctl("SR", T_STICK_R, "", 0.640f, 0.760f, 0.370f)
+
+        // L3 y R3 separados arriba de las palancas
+        l += Ctl("L3", T_BTN, "L3", 0.440f, 0.555f, 0.110f, 13, false, btnCol)
+        l += Ctl("R3", T_BTN, "R3", 0.560f, 0.555f, 0.110f, 14, false, btnCol)
 
         // Botones frontales con colores propios de cada consola
         val fx = 0.860f
@@ -189,12 +189,15 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent) {
         if (!gyroEnabled || event.sensor.type != Sensor.TYPE_GYROSCOPE) return
+        val rxRaw = if (abs(event.values[1]) < 0.04f) 0f else event.values[1]
+        val ryRaw = if (abs(event.values[0]) < 0.04f) 0f else event.values[0]
         val sens = 0.35f + (Prefs.stickSens / 100f) * 0.85f
-        // En modo horizontal, eje X = cabeceo (arriba/abajo), eje Y = guiñada (izq/der)
-        val gx = (-event.values[1] * sens).coerceIn(-1f, 1f)
-        val gy = (-event.values[0] * sens).coerceIn(-1f, 1f)
+        val gx = (-rxRaw * sens).coerceIn(-1f, 1f)
+        val gy = (-ryRaw * sens).coerceIn(-1f, 1f)
         gyroRx = gyroRx * 0.45f + gx * 0.55f
         gyroRy = gyroRy * 0.45f + gy * 0.55f
+        if (abs(gyroRx) < 0.02f) gyroRx = 0f
+        if (abs(gyroRy) < 0.02f) gyroRy = 0f
         push()
     }
 
@@ -224,15 +227,19 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
         val d = dia(k)
         val dx = x - cx(k)
         val dy = y - cy(k)
-        return if (k.rect) {
-            abs(dx) <= halfW(k, d) * 1.05f && abs(dy) <= halfH(k, d) * 1.08f
-        } else {
-            val mult = when (k.type) {
-                T_STICK_L, T_STICK_R -> 1.15f
-                T_DPAD -> 1.08f
-                else -> 1.08f
+        return when {
+            k.rect -> abs(dx) <= halfW(k, d) * 1.05f && abs(dy) <= halfH(k, d) * 1.08f
+            k.type == T_DPAD -> {
+                val arm = d * 0.54f
+                val thick = d * 0.24f
+                (abs(dx) <= arm && abs(dy) <= thick) ||
+                    (abs(dy) <= arm && abs(dx) <= thick) ||
+                    hypot(dx, dy) <= d * 0.36f
             }
-            hypot(dx, dy) <= (d / 2f) * mult
+            else -> {
+                val mult = if (k.type == T_STICK_L || k.type == T_STICK_R) 1.12f else 1.08f
+                hypot(dx, dy) <= (d / 2f) * mult
+            }
         }
     }
 
@@ -243,10 +250,14 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
                 down(e.getPointerId(i), e.getX(i), e.getY(i))
             }
             MotionEvent.ACTION_MOVE -> {
+                val activeIds = HashSet<Int>(e.pointerCount)
+                for (i in 0 until e.pointerCount) activeIds.add(e.getPointerId(i))
+                val stale = owner.keys.filter { it !in activeIds }
+                for (sid in stale) up(sid)
                 for (i in 0 until e.pointerCount) move(e.getPointerId(i), e.getX(i), e.getY(i))
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> up(e.getPointerId(e.actionIndex))
-            MotionEvent.ACTION_CANCEL -> releaseAll()
+            MotionEvent.ACTION_POINTER_UP -> up(e.getPointerId(e.actionIndex))
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> releaseAll()
         }
         invalidate()
         push()
@@ -255,11 +266,15 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
 
     private fun down(id: Int, x: Float, y: Float) {
         val k = controls.lastOrNull { hit(it, x, y) } ?: return
+        if (!editMode && (k.type == T_DPAD || k.type == T_STICK_L || k.type == T_STICK_R) && owner.containsValue(k)) {
+            return
+        }
         owner[id] = k
         if (editMode) { selected = k; grab[id] = floatArrayOf(x - cx(k), y - cy(k)); return }
         when (k.type) {
             T_GYRO -> { buzz(); toggleGyro() }
             T_BTN, T_TRIG_L, T_TRIG_R -> { pressed.add(k); buzz() }
+            T_DPAD -> { buzz(); move(id, x, y) }
             else -> move(id, x, y)
         }
     }
@@ -289,9 +304,11 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
         val k = owner.remove(id)
         grab.remove(id)
         if (k == null || editMode) return
-        pressed.remove(k)
-        vec.remove(k)
-        if (k.type == T_DPAD) hat = 8
+        if (!owner.containsValue(k)) {
+            pressed.remove(k)
+            vec.remove(k)
+            if (k.type == T_DPAD) hat = 8
+        }
     }
 
     fun releaseAll() {
@@ -317,10 +334,19 @@ class GamepadView(ctx: Context) : View(ctx), SensorEventListener {
     }
 
     private fun hatFrom(dx: Float, dy: Float, d: Float): Int {
-        if (hypot(dx, dy) < d * 0.08f) return 8
+        if (hypot(dx, dy) < d * 0.14f) return 8
         var a = Math.toDegrees(atan2(dx.toDouble(), (-dy).toDouble()))
         if (a < 0) a += 360.0
-        return ((a + 22.5) / 45).toInt() % 8
+        return when {
+            a >= 330.0 || a < 30.0 -> 0
+            a < 60.0 -> 1
+            a < 120.0 -> 2
+            a < 150.0 -> 3
+            a < 210.0 -> 4
+            a < 240.0 -> 5
+            a < 300.0 -> 6
+            else -> 7
+        }
     }
 
     /** Aplica zona muerta y sensibilidad. */

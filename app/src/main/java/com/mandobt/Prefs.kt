@@ -84,7 +84,7 @@ object Prefs {
     }
 
     fun deleteProfile(name: String) {
-        sp.edit().remove("base_$name").remove("layout_$name").remove("layout2_$name").remove("layout3_$name").apply()
+        sp.edit().remove("base_$name").remove("layout_$name").remove("layout2_$name").remove("layout3_$name").remove("layout4_$name").apply()
     }
 
     fun renameProfile(old: String, new: String) {
@@ -94,19 +94,20 @@ object Prefs {
         saveProfiles(all)
         val e = sp.edit()
         e.putString("base_$new", base(old))
-        layout(old)?.let { e.putString("layout3_$new", it) }
+        layout(old)?.let { e.putString("layout4_$new", it) }
         e.remove("base_$old")
         e.remove("layout_$old")
         e.remove("layout2_$old")
         e.remove("layout3_$old")
+        e.remove("layout4_$old")
         e.apply()
     }
 
-    fun layout(name: String): String? = sp.getString("layout3_$name", null)
+    fun layout(name: String): String? = sp.getString("layout4_$name", null)
 
     fun saveLayout(name: String, json: String?) {
         val e = sp.edit()
-        if (json == null) e.remove("layout3_$name") else e.putString("layout3_$name", json)
+        if (json == null) e.remove("layout4_$name") else e.putString("layout4_$name", json)
         e.apply()
     }
 }
