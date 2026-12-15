@@ -65,13 +65,19 @@ class MainActivity : Activity() {
                 Toast.makeText(this, err, Toast.LENGTH_LONG).show()
             }
         }
+        KeepAliveService.onCloseRequested = {
+            runOnUiThread { finishAndRemoveTask() }
+        }
         status.text = Hid.status()
         ensurePerms()
     }
 
     override fun onResume() {
         super.onResume()
-        if (hasBtPerm()) Hid.init(this)
+        if (hasBtPerm()) {
+            Hid.init(this)
+            KeepAliveService.start(this)
+        }
         status.text = Hid.status()
     }
 
@@ -87,7 +93,17 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         Hid.onState = null
+        KeepAliveService.onCloseRequested = null
         super.onDestroy()
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onBackPressed() {
+        if (::panels.isInitialized && panels[0].visibility != View.VISIBLE) {
+            show(0)
+            return
+        }
+        moveTaskToBack(true)
     }
 
     override fun onWindowFocusChanged(f: Boolean) {
@@ -106,23 +122,31 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
     private fun ensurePerms() {
+        val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 31) {
-            val need = arrayOf(
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
-                Manifest.permission.BLUETOOTH_SCAN
-            ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-            if (need.isNotEmpty()) {
-                requestPermissions(need.toTypedArray(), 1)
-                return
-            }
+            perms += Manifest.permission.BLUETOOTH_CONNECT
+            perms += Manifest.permission.BLUETOOTH_ADVERTISE
+            perms += Manifest.permission.BLUETOOTH_SCAN
         }
-        Hid.init(this)
+        if (Build.VERSION.SDK_INT >= 33) {
+            perms += Manifest.permission.POST_NOTIFICATIONS
+        }
+        val need = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (hasBtPerm()) {
+            Hid.init(this)
+            KeepAliveService.start(this)
+        }
+        if (need.isNotEmpty()) {
+            requestPermissions(need.toTypedArray(), 1)
+        }
     }
 
     override fun onRequestPermissionsResult(rc: Int, perms: Array<out String>, res: IntArray) {
         super.onRequestPermissionsResult(rc, perms, res)
-        if (hasBtPerm()) Hid.init(this)
+        if (hasBtPerm()) {
+            Hid.init(this)
+            KeepAliveService.start(this)
+        }
         status.text = Hid.status()
     }
 
@@ -317,6 +341,11 @@ class MainActivity : Activity() {
         item("Conexión USB con la PC") { usbHelp() }
         item("Probador de entradas (teléfono receptor)") { show(4) }
         item("Buscar actualización (v" + BuildConfig.VERSION_NAME + ")") { Updater.check(this, true) }
+        item("Cerrar app") {
+            Hid.disconnect()
+            KeepAliveService.stop(this)
+            finishAndRemoveTask()
+        }
         AlertDialog.Builder(this).setTitle(Hid.status())
             .setItems(labels.toTypedArray()) { _, i -> actions[i]() }
             .show()
@@ -657,8 +686,8 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#9AA0A8"))
             textSize = 12f
             setPadding(dp(16), dp(8), dp(16), dp(8))
-            text = "Consejo: deja el teléfono con la pantalla encendida y desactiva el ahorro de batería para esta app. " +
-                    "Si se corta la conexión, la app intenta reconectar sola con el último dispositivo."
+            text = "Consejo: al salir de la app se mantiene activa en segundo plano para no perder la conexión. " +
+                    "Conecta manualmente desde el menú ☰ > Conectar / desconectar y desactiva el ahorro de batería para esta app."
         })
         return ScrollView(this).apply { addView(col) }
     }
