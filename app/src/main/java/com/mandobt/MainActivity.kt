@@ -374,7 +374,7 @@ class MainActivity : Activity() {
                 .show()
             return
         }
-        if (!Hid.hasProxy() || Hid.unsupported) {
+        if (!Hid.registered || Hid.unsupported) {
             Hid.retryInit(this)
         }
         val list = Hid.bonded()
