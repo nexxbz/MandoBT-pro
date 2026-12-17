@@ -33,10 +33,6 @@ object Prefs {
         get() = sp.getBoolean("hp", true)
         set(v) { sp.edit().putBoolean("hp", v).apply() }
 
-    var lastMac: String?
-        get() = sp.getString("mac", null)
-        set(v) { sp.edit().putString("mac", v).apply() }
-
     /** 0 = solo mando, 1 = teclado + mouse, 2 = todo junto */
     var mode: Int
         get() = sp.getInt("mode", 0)

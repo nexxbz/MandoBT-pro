@@ -314,6 +314,7 @@ class MainActivity : Activity() {
             ensurePerms()
             return
         }
+        Hid.allowIncomingAndListen(this)
         try {
             startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
                 .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300))
@@ -373,7 +374,7 @@ class MainActivity : Activity() {
                 .show()
             return
         }
-        if (!Hid.registered || Hid.unsupported) {
+        if (!Hid.hasProxy() || Hid.unsupported) {
             Hid.retryInit(this)
         }
         val list = Hid.bonded()
@@ -391,11 +392,19 @@ class MainActivity : Activity() {
             val labels = list.map { dev ->
                 val name = dev.name ?: dev.address
                 if (dev.address == activeAddr) "● $name (conectado)" else name
-            } + listOf("Desconectar", "Reintentar servicio HID")
+            } + listOf(
+                "Esperar conexión desde PC / otro equipo",
+                "Desconectar",
+                "Reintentar servicio HID"
+            )
             b.setItems(labels.toTypedArray()) { _, i ->
                 when {
                     i < list.size -> Hid.connect(list[i])
-                    i == list.size -> Hid.disconnect()
+                    i == list.size -> {
+                        Hid.allowIncomingAndListen(this)
+                        Toast.makeText(this, "Esperando conexión: conecta ahora desde tu PC u otro teléfono", Toast.LENGTH_LONG).show()
+                    }
+                    i == list.size + 1 -> Hid.disconnect()
                     else -> {
                         Hid.retryInit(this)
                         Toast.makeText(this, "Reiniciando perfil Bluetooth HID…", Toast.LENGTH_SHORT).show()

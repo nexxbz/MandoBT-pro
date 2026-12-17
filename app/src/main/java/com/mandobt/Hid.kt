@@ -81,6 +81,8 @@ object Hid {
     private var switching = false
     private var curMode = 0
     private var pendingDevice: BluetoothDevice? = null
+    private var targetAddress: String? = null
+    private var allowIncoming = false
 
     var host: BluetoothDevice? = null
         private set
@@ -118,6 +120,9 @@ object Hid {
                             registered = false
                             host = null
                             connecting = null
+                            pendingDevice = null
+                            targetAddress = null
+                            allowIncoming = false
                             started = false
                             notifyState()
                         }
@@ -153,7 +158,6 @@ object Hid {
             return
         }
         if (started && proxy != null) {
-            if (!registered && !unsupported) registerNow()
             notifyState()
             return
         }
@@ -178,6 +182,10 @@ object Hid {
         unsupported = false
         lastError = null
         regAttempts = 0
+        pendingDevice = null
+        connecting = null
+        targetAddress = null
+        allowIncoming = false
         val oldProxy = proxy
         if (oldProxy != null) {
             try {
@@ -189,11 +197,13 @@ object Hid {
         }
         proxy = null
         registered = false
+        host = null
         started = false
         init(ctx)
     }
 
     fun isBtEnabled(): Boolean = adapter?.isEnabled == true
+    fun hasProxy(): Boolean = proxy != null
 
     private fun modeName() = when (curMode) {
         0 -> "Mando"
@@ -214,10 +224,11 @@ object Hid {
         adapter == null -> "Bluetooth no disponible"
         adapter?.isEnabled != true -> "Bluetooth apagado"
         unsupported -> "HID no soportado o bloqueado"
-        proxy == null || !registered -> "Iniciando Bluetooth…"
+        proxy == null -> "Iniciando Bluetooth…"
         host != null -> "Conectado a ${host?.name ?: host?.address}"
         connecting != null -> "Conectando a ${connecting?.name ?: connecting?.address}…"
-        else -> "Listo (${modeName()})"
+        registered -> "Esperando conexión (${modeName()})"
+        else -> "Sin conexión (${modeName()})"
     }
 
     fun bonded(): List<BluetoothDevice> = try {
@@ -226,15 +237,39 @@ object Hid {
         emptyList()
     }
 
+    /** Habilita el perfil HID manualmente para aceptar una conexión entrante o un emparejamiento. */
+    fun allowIncomingAndListen(c: Context) {
+        ctx = c.applicationContext
+        lastError = null
+        allowIncoming = true
+        targetAddress = null
+        pendingDevice = null
+        if (proxy == null) {
+            init(ctx)
+            return
+        }
+        if (!registered) {
+            registerNow()
+        } else {
+            notifyState()
+        }
+    }
+
     fun connect(dev: BluetoothDevice) {
         lastError = null
+        allowIncoming = false
+        targetAddress = dev.address
 
         val hp = proxy
         if (hp == null || !registered) {
             pendingDevice = dev
             connecting = dev
             notifyState()
-            if (::ctx.isInitialized) init(ctx)
+            if (hp == null) {
+                if (::ctx.isInitialized) init(ctx)
+            } else {
+                registerNow()
+            }
             return
         }
 
@@ -259,6 +294,7 @@ object Hid {
     private fun doConnect(dev: BluetoothDevice) {
         val hp = proxy ?: return
         connecting = dev
+        targetAddress = dev.address
         notifyState()
         val ok = try {
             hp.connect(dev)
@@ -271,7 +307,7 @@ object Hid {
                     val retryOk = try { proxy?.connect(dev) == true } catch (_: Exception) { false }
                     if (!retryOk) {
                         connecting = null
-                        lastError = "No se pudo conectar desde el teléfono. Prueba conectar hacia este teléfono desde el menú Bluetooth de tu PC u otro dispositivo."
+                        lastError = "No se pudo conectar desde el teléfono. Conecta hacia este teléfono desde el menú Bluetooth de tu PC u otro dispositivo."
                         notifyState()
                     }
                 }
@@ -280,32 +316,47 @@ object Hid {
     }
 
     fun disconnect() {
+        main.removeCallbacks(retryReg)
         pendingDevice = null
         connecting = null
+        targetAddress = null
+        allowIncoming = false
+        switching = false
         try {
             host?.let { proxy?.disconnect(it) }
         } catch (_: Exception) { }
+        host = null
+        unregisterNow()
         notifyState()
     }
 
     /** Cambia el tipo de dispositivo. El otro equipo debe olvidar el emparejamiento y emparejar de nuevo. */
     fun setMode(m: Int) {
         Prefs.mode = m
+        curMode = m
         pendingDevice = null
         connecting = null
+        targetAddress = null
+        allowIncoming = false
+        switching = false
         lastPad = ByteArray(0)
         try { host?.let { proxy?.disconnect(it) } } catch (_: Exception) { }
+        host = null
+        unregisterNow()
+        notifyState()
+    }
+
+    private fun unregisterNow() {
         val hp = proxy ?: return
         if (registered) {
-            switching = true
-            try { hp.unregisterApp() } catch (_: Exception) { switching = false; registerNow() }
-        } else {
-            registerNow()
+            try { hp.unregisterApp() } catch (_: Exception) { }
         }
+        registered = false
     }
 
     private fun registerNow() {
         val hp = proxy ?: return
+        if (!allowIncoming && pendingDevice == null && targetAddress == null) return
         main.removeCallbacks(retryReg)
         curMode = Prefs.mode
         val sub: Byte = if (curMode == 0) 0x08.toByte() else BluetoothHidDevice.SUBCLASS1_COMBO
@@ -343,7 +394,11 @@ object Hid {
             if (profile != BluetoothProfile.HID_DEVICE) return
             proxy = p as BluetoothHidDevice
             regAttempts = 0
-            registerNow()
+            if (allowIncoming || pendingDevice != null) {
+                registerNow()
+            } else {
+                notifyState()
+            }
         }
 
         override fun onServiceDisconnected(profile: Int) {
@@ -367,8 +422,25 @@ object Hid {
                 regAttempts = 0
                 unsupported = false
                 if (pluggedDevice != null) {
-                    host = pluggedDevice
-                    connecting = null
+                    val allowed = allowIncoming ||
+                            pluggedDevice.address == targetAddress ||
+                            pluggedDevice.address == pendingDevice?.address
+                    if (allowed) {
+                        host = pluggedDevice
+                        connecting = null
+                        pendingDevice = null
+                        allowIncoming = false
+                        targetAddress = pluggedDevice.address
+                    } else {
+                        try { proxy?.disconnect(pluggedDevice) } catch (_: Exception) { }
+                        val pend = pendingDevice
+                        pendingDevice = null
+                        if (pend != null) {
+                            main.post { doConnect(pend) }
+                        } else if (!allowIncoming && targetAddress == null) {
+                            main.post { unregisterNow(); notifyState() }
+                        }
+                    }
                 } else {
                     val pend = pendingDevice
                     pendingDevice = null
@@ -376,9 +448,14 @@ object Hid {
                         main.post { doConnect(pend) }
                     }
                 }
-            } else if (switching) {
-                switching = false
-                main.post { registerNow() }
+            } else {
+                host = null
+                if (switching) {
+                    switching = false
+                    if (allowIncoming || pendingDevice != null) {
+                        main.post { registerNow() }
+                    }
+                }
             }
             notifyState()
         }
@@ -386,13 +463,34 @@ object Hid {
         override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
             when (state) {
                 BluetoothProfile.STATE_CONNECTING -> {
-                    connecting = device
-                    lastError = null
+                    val allowed = allowIncoming ||
+                            device.address == targetAddress ||
+                            device.address == pendingDevice?.address ||
+                            device.address == connecting?.address
+                    if (allowed) {
+                        connecting = device
+                        lastError = null
+                    } else {
+                        return
+                    }
                 }
                 BluetoothProfile.STATE_CONNECTED -> {
+                    val allowed = allowIncoming ||
+                            device.address == targetAddress ||
+                            device.address == pendingDevice?.address ||
+                            device.address == connecting?.address
+                    if (!allowed) {
+                        try { proxy?.disconnect(device) } catch (_: Exception) { }
+                        if (host == null && pendingDevice == null && connecting == null && !allowIncoming) {
+                            main.post { unregisterNow(); notifyState() }
+                        }
+                        return
+                    }
                     host = device
                     connecting = null
                     pendingDevice = null
+                    targetAddress = device.address
+                    allowIncoming = false
                     lastError = null
                     lastPad = ByteArray(0)
                     // Enviar reporte neutro inicial para que el host reconozca el dispositivo al instante
@@ -409,6 +507,9 @@ object Hid {
                     if (pend != null) {
                         pendingDevice = null
                         main.post { doConnect(pend) }
+                    } else if (host == null && !allowIncoming) {
+                        targetAddress = null
+                        main.post { unregisterNow(); notifyState() }
                     }
                 }
             }
@@ -448,6 +549,10 @@ object Hid {
         override fun onVirtualCableUnplug(device: BluetoothDevice) {
             if (host?.address == device.address) host = null
             if (connecting?.address == device.address) connecting = null
+            if (host == null && !allowIncoming) {
+                targetAddress = null
+                main.post { unregisterNow(); notifyState() }
+            }
             notifyState()
         }
     }
